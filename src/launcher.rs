@@ -784,8 +784,13 @@ mod tests {
             "/opt/nvm/current/bin:/usr/bin",
             Path::new("/run/user/1000/sam"),
         );
+        let expected_pid = posix_shell_quote(
+            &Path::new("/run/user/1000/sam")
+                .join("mcp-inspector.pid")
+                .to_string_lossy(),
+        );
         assert!(wrapper.starts_with("#!/bin/sh\n"));
-        assert!(wrapper.contains("echo $$ > /run/user/1000/sam/mcp-inspector.pid"));
+        assert!(wrapper.contains(&format!("echo $$ > {expected_pid}")));
         assert!(wrapper.contains("cd '/tmp/my workspace' || exit 1"));
         assert!(wrapper.contains("exec npx --yes @mcp/inspector@latest --port 6274 \"$@\""));
 
