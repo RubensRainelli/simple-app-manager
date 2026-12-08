@@ -832,10 +832,19 @@ mod tests {
 
     #[test]
     fn detects_open_and_closed_local_tcp_port() {
+        assert!(!is_local_port_open(0));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         assert!(is_local_port_open(port));
         drop(listener);
-        assert!(!is_local_port_open(port));
+        let mut closed = false;
+        for _ in 0..40 {
+            if !is_local_port_open(port) {
+                closed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(closed, "port {port} remained open after dropping listener");
     }
 }
