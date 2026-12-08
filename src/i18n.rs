@@ -187,6 +187,28 @@ pub enum TextKey {
     RunnerMissing,
     BtnSaveSettings,
 
+    // Self-Update (Simple App Manager)
+    SectionSelfUpdate,
+    FieldCheckSelfUpdates,
+    BtnCheckSelfUpdates,
+    BtnCheckingUpdates,
+    BtnUpdateSelfNow,
+    BtnRestartNow,
+    BtnOpenReleases,
+    SelfUpdateUpToDate,
+    SelfUpdateAvailableBanner,
+    SelfUpdateReadyRestart,
+    SelfUpdateAppImageLabel,
+    SelfUpdateNonAppImageNote,
+
+    // Move AppImage Confirmation Modal
+    MoveAppImageModalTitle,
+    MoveAppImageModalBody,
+    MoveAppImageCurrentLabel,
+    MoveAppImageTargetLabel,
+    BtnMoveAndCreateLauncher,
+    BtnKeepAndCreateLauncher,
+
     // About & License View
     AboutTitle,
     AboutDescription,
@@ -460,6 +482,44 @@ pub fn t(lang: Language, key: TextKey) -> &'static str {
         (Language::En, TextKey::BtnSaveSettings) => "Save Settings",
         (Language::It, TextKey::BtnSaveSettings) => "Salva Impostazioni",
 
+        (Language::En, TextKey::SectionSelfUpdate) => "Simple App Manager Updates",
+        (Language::It, TextKey::SectionSelfUpdate) => "Aggiornamenti Simple App Manager",
+        (Language::En, TextKey::FieldCheckSelfUpdates) => "Check for new Simple App Manager releases on startup",
+        (Language::It, TextKey::FieldCheckSelfUpdates) => "Controlla automaticamente nuove versioni di Simple App Manager all'avvio",
+        (Language::En, TextKey::BtnCheckSelfUpdates) => "Check for Updates",
+        (Language::It, TextKey::BtnCheckSelfUpdates) => "Verifica Aggiornamenti",
+        (Language::En, TextKey::BtnCheckingUpdates) => "Checking...",
+        (Language::It, TextKey::BtnCheckingUpdates) => "Controllo in corso...",
+        (Language::En, TextKey::BtnUpdateSelfNow) => "Update AppImage Now",
+        (Language::It, TextKey::BtnUpdateSelfNow) => "Aggiorna AppImage Ora",
+        (Language::En, TextKey::BtnRestartNow) => "Restart App Now",
+        (Language::It, TextKey::BtnRestartNow) => "Riavvia App Ora",
+        (Language::En, TextKey::BtnOpenReleases) => "Open Releases Page",
+        (Language::It, TextKey::BtnOpenReleases) => "Apri Pagina Release",
+        (Language::En, TextKey::SelfUpdateUpToDate) => "You are running the latest version.",
+        (Language::It, TextKey::SelfUpdateUpToDate) => "Stai usando l'ultima versione disponibile.",
+        (Language::En, TextKey::SelfUpdateAvailableBanner) => "A new version of Simple App Manager is available.",
+        (Language::It, TextKey::SelfUpdateAvailableBanner) => "È disponibile una nuova versione di Simple App Manager.",
+        (Language::En, TextKey::SelfUpdateReadyRestart) => "AppImage updated cleanly! Restart to use the new version.",
+        (Language::It, TextKey::SelfUpdateReadyRestart) => "AppImage aggiornato! Riavvia per usare la nuova versione.",
+        (Language::En, TextKey::SelfUpdateAppImageLabel) => "Running as AppImage",
+        (Language::It, TextKey::SelfUpdateAppImageLabel) => "In esecuzione come AppImage",
+        (Language::En, TextKey::SelfUpdateNonAppImageNote) => "Automatic 1-click self-update is available when running from SimpleAppManager.AppImage (or download the latest build from Releases).",
+        (Language::It, TextKey::SelfUpdateNonAppImageNote) => "L'auto-aggiornamento con un clic è disponibile quando avvii Simple App Manager come .AppImage (altrimenti scarica l'ultima build dalle Release).",
+
+        (Language::En, TextKey::MoveAppImageModalTitle) => "Move AppImage to Dedicated Applications Folder?",
+        (Language::It, TextKey::MoveAppImageModalTitle) => "Spostare l'AppImage nella cartella Applicazioni dedicata?",
+        (Language::En, TextKey::MoveAppImageModalBody) => "This AppImage is currently inside your Downloads folder. Moving it to ~/Applications keeps your launchers working reliably even if you clean Downloads.",
+        (Language::It, TextKey::MoveAppImageModalBody) => "Questo AppImage si trova nella cartella Scaricati/Downloads. Spostarlo in ~/Applications evita che il launcher smetta di funzionare se svuoti i download.",
+        (Language::En, TextKey::MoveAppImageCurrentLabel) => "Current location",
+        (Language::It, TextKey::MoveAppImageCurrentLabel) => "Posizione attuale",
+        (Language::En, TextKey::MoveAppImageTargetLabel) => "Dedicated folder destination",
+        (Language::It, TextKey::MoveAppImageTargetLabel) => "Destinazione consigliata",
+        (Language::En, TextKey::BtnMoveAndCreateLauncher) => "Move to ~/Applications & Create Launcher",
+        (Language::It, TextKey::BtnMoveAndCreateLauncher) => "Sposta in ~/Applications e Crea Launcher",
+        (Language::En, TextKey::BtnKeepAndCreateLauncher) => "Keep in Downloads & Create Launcher",
+        (Language::It, TextKey::BtnKeepAndCreateLauncher) => "Mantieni qui e Crea Launcher",
+
         (Language::En, TextKey::AboutTitle) => "About & PEFL v1.0 License",
         (Language::It, TextKey::AboutTitle) => "Informazioni e Licenza PEFL v1.0",
         (Language::En, TextKey::AboutDescription) => "Simple App Manager is a 100% Rust desktop utility built for anyone who wants to organize, launch, update, and stop terminal-based JS tools and AppImages with one click.",
@@ -595,6 +655,47 @@ pub fn update_done_toast(lang: Language, detail: &str) -> String {
     }
 }
 
+pub fn self_update_available_text(lang: Language, latest_version: &str) -> String {
+    match lang {
+        Language::En => {
+            format!("Simple App Manager {latest_version} is available for download.")
+        }
+        Language::It => {
+            format!("È disponibile Simple App Manager {latest_version}.")
+        }
+    }
+}
+
+pub fn self_update_ready_text(lang: Language, version: &str) -> String {
+    match lang {
+        Language::En => {
+            format!("Simple App Manager updated to {version}! Restart to launch the new version.")
+        }
+        Language::It => {
+            format!(
+                "Simple App Manager aggiornato a {version}! Riavvia per usare la nuova versione."
+            )
+        }
+    }
+}
+
+pub fn appimage_moved_toast(lang: Language, name: &str, dest_path: &std::path::Path) -> String {
+    match lang {
+        Language::En => {
+            format!(
+                "Moved '{name}' to {} and created launcher.",
+                dest_path.display()
+            )
+        }
+        Language::It => {
+            format!(
+                "'{name}' spostato in {} e launcher creato.",
+                dest_path.display()
+            )
+        }
+    }
+}
+
 pub fn format_memory_mb(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if mb >= 100.0 {
@@ -647,6 +748,13 @@ mod tests {
             TextKey::BtnStop,
             TextKey::BtnForceKill,
             TextKey::BtnUpdate,
+            TextKey::SectionSelfUpdate,
+            TextKey::BtnCheckSelfUpdates,
+            TextKey::BtnUpdateSelfNow,
+            TextKey::BtnRestartNow,
+            TextKey::MoveAppImageModalTitle,
+            TextKey::BtnMoveAndCreateLauncher,
+            TextKey::BtnKeepAndCreateLauncher,
             TextKey::PeflHeaderTitle,
             TextKey::PeflBtnAccept,
             TextKey::PeflBtnDeclineExit,

@@ -27,12 +27,14 @@ use std::time::{Duration, Instant};
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2};
 
 use crate::i18n::{
-    app_added_toast, app_launched_toast, app_stopped_toast, filter_label_with_count,
-    format_memory_mb, launcher_removed_toast, launcher_saved_toast, resolve_language,
-    running_on_port, t, update_done_toast, TextKey,
+    app_added_toast, app_launched_toast, app_stopped_toast, appimage_moved_toast,
+    filter_label_with_count, format_memory_mb, launcher_removed_toast, launcher_saved_toast,
+    resolve_language, running_on_port, self_update_available_text, self_update_ready_text, t,
+    update_done_toast, TextKey,
 };
 use crate::launcher::{
-    create_or_update_launcher, prepare_launcher_icon, remove_launcher, LauncherPaths,
+    create_or_update_launcher, move_appimage_to_dir, prepare_launcher_icon, remove_launcher,
+    LauncherPaths,
 };
 use crate::license::{current_epoch_secs, is_acceptance_valid};
 use crate::models::{
@@ -41,19 +43,24 @@ use crate::models::{
 };
 use crate::process_manager::{open_url_in_browser, ProcessManager};
 use crate::scanner::{
-    build_enriched_path, clean_appimage_display_name, default_appimage_folders, scan_all,
+    build_enriched_path, clean_appimage_display_name, dedicated_applications_dir,
+    default_appimage_folders, is_path_in_downloads_dir, is_path_inside_any_dir, scan_all,
 };
 use crate::storage::Storage;
 use crate::tray::{TrayEvent, TrayHandle, TrayRunningItem, TrayStateSnapshot};
-use crate::updater::{download_appimage, refresh_js_app};
+use crate::updater::{
+    apply_self_appimage_update, check_self_update, current_self_appimage_path, download_appimage,
+    refresh_js_app, restart_self_appimage, DownloadResult, SelfUpdateInfo, CURRENT_APP_VERSION,
+};
 
 use self::icons::{accent_color_for_app, AppIconCache};
 use self::modals::{
     show_about_license_view, show_add_appimage_view, show_add_js_view, show_launcher_editor_modal,
-    show_pefl_gate, AboutAction, AddAppImageAction, AddAppImageState, AddJsAction, AddJsAppState,
-    LauncherEditorAction, LauncherEditorState, PeflGateAction, PeflGateState,
+    show_move_appimage_prompt, show_pefl_gate, AboutAction, AddAppImageAction, AddAppImageState,
+    AddJsAction, AddJsAppState, LauncherEditorAction, LauncherEditorState, MoveAppImageAction,
+    MoveAppImagePromptState, PeflGateAction, PeflGateState, PendingLauncherCreation,
 };
-use self::settings::{show_settings_view, SettingsAction, SettingsViewState};
+use self::settings::{show_settings_view, SelfUpdateUiStatus, SettingsAction, SettingsViewState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -87,7 +94,7 @@ enum BgMessage {
         total: Option<u64>,
     },
     AppImageInstallCompleted {
-        result: Result<crate::updater::DownloadResult, String>,
+        result: Result<DownloadResult, String>,
         display_name: String,
         update_url: String,
         custom_icon: Option<PathBuf>,
@@ -95,11 +102,23 @@ enum BgMessage {
     },
     AppImageUpdateCompleted {
         app_id: String,
-        result: Result<crate::updater::DownloadResult, String>,
+        result: Result<DownloadResult, String>,
     },
     JsRefreshCompleted {
         app_id: String,
         result: Result<String, String>,
+    },
+    SelfUpdateChecked {
+        result: Result<SelfUpdateInfo, String>,
+        manual: bool,
+    },
+    SelfUpdateProgress {
+        bytes: u64,
+        total: Option<u64>,
+    },
+    SelfUpdateCompleted {
+        result: Result<DownloadResult, String>,
+        version: String,
     },
 }
 
@@ -138,9 +157,20 @@ pub struct SimpleAppManagerApp {
     bg_rx: Receiver<BgMessage>,
 
     launcher_editor: Option<LauncherEditorState>,
+    move_appimage_prompt: Option<MoveAppImagePromptState>,
     add_js_state: AddJsAppState,
     add_appimage_state: AddAppImageState,
     settings_state: SettingsViewState,
+
+    self_appimage_path: Option<PathBuf>,
+    self_update_info: Option<SelfUpdateInfo>,
+    self_update_checking: bool,
+    self_update_downloading: bool,
+    self_update_bytes: u64,
+    self_update_total: Option<u64>,
+    self_update_ready_version: Option<String>,
+    self_update_error: Option<String>,
+    self_update_banner_dismissed: bool,
 }
 
 impl SimpleAppManagerApp {
@@ -167,6 +197,7 @@ impl SimpleAppManagerApp {
             .into_iter()
             .next()
             .unwrap_or_else(|| PathBuf::from("."));
+        let self_appimage_path = current_self_appimage_path();
 
         let mut app = Self {
             storage,
@@ -196,14 +227,27 @@ impl SimpleAppManagerApp {
             bg_tx,
             bg_rx,
             launcher_editor: None,
+            move_appimage_prompt: None,
             add_js_state: AddJsAppState::default(),
             add_appimage_state: AddAppImageState::with_default_folder(default_appimage_dir),
             settings_state: SettingsViewState::default(),
+            self_appimage_path,
+            self_update_info: None,
+            self_update_checking: false,
+            self_update_downloading: false,
+            self_update_bytes: 0,
+            self_update_total: None,
+            self_update_ready_version: None,
+            self_update_error: None,
+            self_update_banner_dismissed: false,
         };
 
         app.apply_theme(&cc.egui_ctx);
         app.start_background_scan(&cc.egui_ctx);
         app.start_process_poller(&cc.egui_ctx);
+        if app.config.check_self_updates_on_startup {
+            app.start_self_update_check(&cc.egui_ctx, false);
+        }
         app.sync_tray();
         app
     }
@@ -491,6 +535,79 @@ impl SimpleAppManagerApp {
         });
     }
 
+    fn start_self_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.self_update_checking || self.self_update_downloading {
+            return;
+        }
+        self.self_update_checking = true;
+        if manual {
+            self.self_update_error = None;
+        }
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+        let self_path = self.self_appimage_path.clone();
+
+        thread::spawn(move || {
+            let result = check_self_update(CURRENT_APP_VERSION, self_path);
+            let _ = tx.send(BgMessage::SelfUpdateChecked { result, manual });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_self_appimage_update(&mut self, ctx: &egui::Context) {
+        if self.self_update_downloading {
+            return;
+        }
+        let Some(appimage_path) = self.self_appimage_path.clone() else {
+            return;
+        };
+        let Some(info) = &self.self_update_info else {
+            return;
+        };
+        let Some(download_url) = info.appimage_download_url.clone() else {
+            return;
+        };
+        let version = info.latest_version.clone();
+
+        self.self_update_downloading = true;
+        self.self_update_bytes = 0;
+        self.self_update_total = None;
+        self.self_update_error = None;
+
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx_clone.clone();
+            let result =
+                apply_self_appimage_update(&download_url, &appimage_path, move |bytes, total| {
+                    let _ = tx_prog.send(BgMessage::SelfUpdateProgress { bytes, total });
+                    ctx_prog.request_repaint();
+                });
+            let _ = tx.send(BgMessage::SelfUpdateCompleted { result, version });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn restart_after_self_update(&mut self, ctx: &egui::Context) {
+        let Some(appimage_path) = self.self_appimage_path.clone() else {
+            return;
+        };
+        match restart_self_appimage(&appimage_path) {
+            Ok(()) => {
+                self.quitting_for_real = true;
+                if let Some(tray) = &mut self.tray {
+                    tray.shutdown();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(err) => {
+                self.set_toast(err, ToastLevel::Error);
+            }
+        }
+    }
+
     fn drain_background_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
@@ -649,6 +766,52 @@ impl SimpleAppManagerApp {
                         }
                     }
                 }
+                BgMessage::SelfUpdateChecked { result, manual } => {
+                    self.self_update_checking = false;
+                    match result {
+                        Ok(info) => {
+                            self.self_update_error = None;
+                            if info.is_update_available {
+                                self.self_update_banner_dismissed = false;
+                            } else if manual {
+                                self.set_toast(
+                                    t(self.lang, TextKey::SelfUpdateUpToDate),
+                                    ToastLevel::Info,
+                                );
+                            }
+                            self.self_update_info = Some(info);
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.self_update_error = Some(err.clone());
+                                self.set_toast(err, ToastLevel::Error);
+                            }
+                        }
+                    }
+                }
+                BgMessage::SelfUpdateProgress { bytes, total } => {
+                    self.self_update_bytes = bytes;
+                    self.self_update_total = total;
+                }
+                BgMessage::SelfUpdateCompleted { result, version } => {
+                    self.self_update_downloading = false;
+                    match result {
+                        Ok(dl) => {
+                            self.self_appimage_path = Some(dl.installed_path);
+                            self.self_update_ready_version = Some(version.clone());
+                            self.self_update_error = None;
+                            self.self_update_banner_dismissed = false;
+                            self.set_toast(
+                                self_update_ready_text(self.lang, &version),
+                                ToastLevel::Info,
+                            );
+                        }
+                        Err(err) => {
+                            self.self_update_error = Some(err.clone());
+                            self.set_toast(err, ToastLevel::Error);
+                        }
+                    }
+                }
             }
         }
     }
@@ -720,6 +883,42 @@ impl SimpleAppManagerApp {
         let Some(editor) = self.launcher_editor.take() else {
             return;
         };
+        if !editor.is_edit {
+            if let Some(app) = self.apps.iter().find(|a| a.id == editor.app_id) {
+                if let AppKind::AppImage { path, .. } = &app.kind {
+                    let apps_dir = dedicated_applications_dir();
+                    if is_path_in_downloads_dir(path)
+                        && !is_path_inside_any_dir(path, std::slice::from_ref(&apps_dir))
+                    {
+                        let target_path = path
+                            .file_name()
+                            .map(|f| apps_dir.join(f))
+                            .unwrap_or_else(|| apps_dir.join("app.AppImage"));
+                        let app_name = if editor.name.trim().is_empty() {
+                            app.name.clone()
+                        } else {
+                            editor.name.trim().to_string()
+                        };
+                        self.move_appimage_prompt = Some(MoveAppImagePromptState {
+                            app_name,
+                            current_path: path.clone(),
+                            target_dir: apps_dir,
+                            target_path,
+                            pending: PendingLauncherCreation::FromEditor(Box::new(editor)),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        self.finalize_launcher_editor_save(editor, None);
+    }
+
+    fn finalize_launcher_editor_save(
+        &mut self,
+        editor: LauncherEditorState,
+        move_to_dir: Option<&std::path::Path>,
+    ) {
         let Some(idx) = self.apps.iter().position(|a| a.id == editor.app_id) else {
             return;
         };
@@ -729,6 +928,37 @@ impl SimpleAppManagerApp {
             app.name = editor.name.trim().to_string();
         }
         app.description = editor.description.trim().to_string();
+
+        let mut moved_to: Option<PathBuf> = None;
+        if let Some(dest_dir) = move_to_dir {
+            if let AppKind::AppImage { path, .. } = &mut app.kind {
+                let old_path = path.clone();
+                let is_self_appimage = self.self_appimage_path.as_ref().is_some_and(|sp| {
+                    sp == &old_path
+                        || sp.canonicalize().ok().is_some_and(|cs| {
+                            old_path.canonicalize().ok().is_some_and(|co| cs == co)
+                        })
+                });
+                match move_appimage_to_dir(&old_path, dest_dir) {
+                    Ok(new_path) => {
+                        *path = new_path.clone();
+                        let old_default_desc = format!("AppImage ({})", old_path.display());
+                        if app.description.is_empty() || app.description == old_default_desc {
+                            app.description = format!("AppImage ({})", new_path.display());
+                        }
+                        if is_self_appimage {
+                            self.self_appimage_path = Some(new_path.clone());
+                        }
+                        moved_to = Some(new_path);
+                    }
+                    Err(err) => {
+                        self.set_toast(err, ToastLevel::Error);
+                        return;
+                    }
+                }
+            }
+        }
+
         app.custom_port = editor.custom_port_str.trim().parse::<u16>().ok();
         app.update.update_url =
             Some(editor.update_url_str.trim().to_string()).filter(|s| !s.is_empty());
@@ -785,7 +1015,10 @@ impl SimpleAppManagerApp {
                 if let Some(new_icon) = &app.icon_path {
                     self.icon_cache.invalidate(new_icon);
                 }
-                let msg = launcher_saved_toast(self.lang, &app.name);
+                let msg = match moved_to {
+                    Some(dest) => appimage_moved_toast(self.lang, &app.name, &dest),
+                    None => launcher_saved_toast(self.lang, &app.name),
+                };
                 self.apps[idx] = app;
                 self.save_all_state();
                 self.set_toast(msg, ToastLevel::Info);
@@ -796,6 +1029,83 @@ impl SimpleAppManagerApp {
                 self.set_toast(err, ToastLevel::Error);
             }
         }
+    }
+
+    fn finalize_register_local_appimage(
+        &mut self,
+        mut app: ManagedApp,
+        create_now: bool,
+        move_to_dir: Option<&std::path::Path>,
+    ) {
+        let mut moved_to: Option<PathBuf> = None;
+        if let Some(dest_dir) = move_to_dir {
+            if let AppKind::AppImage { path, .. } = &mut app.kind {
+                let old_path = path.clone();
+                let is_self_appimage = self.self_appimage_path.as_ref().is_some_and(|sp| {
+                    sp == &old_path
+                        || sp.canonicalize().ok().is_some_and(|cs| {
+                            old_path.canonicalize().ok().is_some_and(|co| cs == co)
+                        })
+                });
+                match move_appimage_to_dir(&old_path, dest_dir) {
+                    Ok(new_path) => {
+                        *path = new_path.clone();
+                        let old_default_desc = format!("AppImage ({})", old_path.display());
+                        if app.description.is_empty() || app.description == old_default_desc {
+                            app.description = format!("AppImage ({})", new_path.display());
+                        }
+                        if is_self_appimage {
+                            self.self_appimage_path = Some(new_path.clone());
+                        }
+                        moved_to = Some(new_path);
+                    }
+                    Err(err) => {
+                        self.set_toast(err, ToastLevel::Error);
+                        return;
+                    }
+                }
+            }
+        }
+
+        let custom_icon = app.icon_path.clone();
+        if create_now {
+            let enriched = build_enriched_path();
+            if let Err(e) = create_or_update_launcher(
+                &mut app,
+                &self.launcher_paths,
+                &enriched,
+                vec!["Utility".to_string()],
+                false,
+                custom_icon.as_deref(),
+            ) {
+                self.set_toast(e, ToastLevel::Error);
+            }
+        } else if let Some(ic) = custom_icon.as_deref() {
+            let slug = app.slug();
+            if let Ok(dest) = prepare_launcher_icon(&app, &slug, self.active_icons_dir(), Some(ic))
+            {
+                app.icon_path = Some(dest);
+            }
+        }
+        if let Some(p) = &app.icon_path {
+            self.icon_cache.invalidate(p);
+        }
+
+        let name = app.name.clone();
+        self.apps.retain(|a| a.id != app.id);
+        self.apps.push(app);
+        self.save_all_state();
+        self.add_appimage_state.local_path.clear();
+        self.add_appimage_state.name.clear();
+        self.add_appimage_state.update_url.clear();
+        self.add_appimage_state.custom_icon.clear();
+        self.active_tab = ActiveTab::Apps;
+
+        let toast_msg = match moved_to {
+            Some(dest) => appimage_moved_toast(self.lang, &name, &dest),
+            None => app_added_toast(self.lang, &name),
+        };
+        self.set_toast(toast_msg, ToastLevel::Info);
     }
 
     fn apply_launcher_editor_remove(&mut self) {
@@ -1306,6 +1616,118 @@ impl eframe::App for SimpleAppManagerApp {
                 ui.add_space(6.0);
             }
 
+            // Self-Update Notification Banner (when a newer release is found or ready to restart)
+            if let Some(ready_ver) = self.self_update_ready_version.clone() {
+                let color = Color32::from_rgb(16, 185, 129);
+                let mut do_restart = false;
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(
+                        color.r(),
+                        color.g(),
+                        color.b(),
+                        24,
+                    ))
+                    .stroke(Stroke::new(1.0_f32, color))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(self_update_ready_text(lang, &ready_ver))
+                                    .color(color)
+                                    .strong(),
+                            );
+                            if ui
+                                .button(RichText::new(t(lang, TextKey::BtnRestartNow)).strong())
+                                .clicked()
+                            {
+                                do_restart = true;
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+                if do_restart {
+                    self.restart_after_self_update(ctx);
+                }
+            } else if let Some(info) = self.self_update_info.clone() {
+                if info.is_update_available && !self.self_update_banner_dismissed {
+                    let color = Color32::from_rgb(59, 130, 246);
+                    let mut do_update = false;
+                    let mut open_releases = false;
+                    let mut dismiss = false;
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            color.r(),
+                            color.g(),
+                            color.b(),
+                            24,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, color))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(self_update_available_text(
+                                        lang,
+                                        &info.latest_version,
+                                    ))
+                                    .color(Color32::from_rgb(96, 165, 250))
+                                    .strong(),
+                                );
+                                if self.self_update_downloading {
+                                    let frac = self
+                                        .self_update_total
+                                        .filter(|&tot| tot > 0)
+                                        .map(|tot| {
+                                            (self.self_update_bytes as f32 / tot as f32)
+                                                .clamp(0.0, 1.0)
+                                        })
+                                        .unwrap_or(0.0);
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .desired_width(140.0)
+                                            .animate(true),
+                                    );
+                                } else if self.self_appimage_path.is_some()
+                                    && info.appimage_download_url.is_some()
+                                    && ui
+                                        .button(
+                                            RichText::new(t(lang, TextKey::BtnUpdateSelfNow))
+                                                .strong(),
+                                        )
+                                        .clicked()
+                                {
+                                    do_update = true;
+                                }
+                                if ui.button(t(lang, TextKey::BtnOpenReleases)).clicked() {
+                                    open_releases = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            dismiss = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                    if do_update {
+                        self.start_self_appimage_update(ctx);
+                    }
+                    if open_releases {
+                        if let Err(e) = open_url_in_browser(&info.release_url) {
+                            self.set_toast(e, ToastLevel::Error);
+                        }
+                    }
+                    if dismiss {
+                        self.self_update_banner_dismissed = true;
+                    }
+                }
+            }
+
             // Toast notification banner
             let mut dismiss_toast = false;
             if let Some(toast) = &self.toast {
@@ -1407,44 +1829,37 @@ impl eframe::App for SimpleAppManagerApp {
                     ) {
                         AddAppImageAction::None => {}
                         AddAppImageAction::RegisterLocal(boxed_app, create_now) => {
-                            let mut app = *boxed_app;
-                            let custom_icon = app.icon_path.clone();
+                            let mut prompt_state: Option<MoveAppImagePromptState> = None;
                             if create_now {
-                                let enriched = build_enriched_path();
-                                if let Err(e) = create_or_update_launcher(
-                                    &mut app,
-                                    &self.launcher_paths,
-                                    &enriched,
-                                    vec!["Utility".to_string()],
-                                    false,
-                                    custom_icon.as_deref(),
-                                ) {
-                                    self.set_toast(e, ToastLevel::Error);
-                                }
-                            } else if let Some(ic) = custom_icon.as_deref() {
-                                let slug = app.slug();
-                                if let Ok(dest) = prepare_launcher_icon(
-                                    &app,
-                                    &slug,
-                                    self.active_icons_dir(),
-                                    Some(ic),
-                                ) {
-                                    app.icon_path = Some(dest);
+                                if let AppKind::AppImage { path, .. } = &boxed_app.kind {
+                                    let apps_dir = dedicated_applications_dir();
+                                    if is_path_in_downloads_dir(path)
+                                        && !is_path_inside_any_dir(
+                                            path,
+                                            std::slice::from_ref(&apps_dir),
+                                        )
+                                    {
+                                        let target_path = path
+                                            .file_name()
+                                            .map(|f| apps_dir.join(f))
+                                            .unwrap_or_else(|| apps_dir.join("app.AppImage"));
+                                        prompt_state = Some(MoveAppImagePromptState {
+                                            app_name: boxed_app.name.clone(),
+                                            current_path: path.clone(),
+                                            target_dir: apps_dir,
+                                            target_path,
+                                            pending: PendingLauncherCreation::FromRegisterLocal(
+                                                Box::new(*boxed_app.clone()),
+                                            ),
+                                        });
+                                    }
                                 }
                             }
-                            if let Some(p) = &app.icon_path {
-                                self.icon_cache.invalidate(p);
+                            if let Some(prompt) = prompt_state {
+                                self.move_appimage_prompt = Some(prompt);
+                            } else {
+                                self.finalize_register_local_appimage(*boxed_app, create_now, None);
                             }
-                            let name = app.name.clone();
-                            self.apps.retain(|a| a.id != app.id);
-                            self.apps.push(app);
-                            self.save_all_state();
-                            self.add_appimage_state.local_path.clear();
-                            self.add_appimage_state.name.clear();
-                            self.add_appimage_state.update_url.clear();
-                            self.add_appimage_state.custom_icon.clear();
-                            self.active_tab = ActiveTab::Apps;
-                            self.set_toast(app_added_toast(lang, &name), ToastLevel::Info);
                         }
                         AddAppImageAction::StartDownload {
                             url,
@@ -1467,6 +1882,17 @@ impl eframe::App for SimpleAppManagerApp {
                     }
                 }
                 ActiveTab::Settings => {
+                    let self_update_status = SelfUpdateUiStatus {
+                        current_version: CURRENT_APP_VERSION,
+                        self_appimage_path: self.self_appimage_path.as_deref(),
+                        checking: self.self_update_checking,
+                        downloading: self.self_update_downloading,
+                        progress_bytes: self.self_update_bytes,
+                        progress_total: self.self_update_total,
+                        info: self.self_update_info.as_ref(),
+                        ready_version: self.self_update_ready_version.as_deref(),
+                        error: self.self_update_error.as_deref(),
+                    };
                     let act = show_settings_view(
                         ui,
                         lang,
@@ -1475,6 +1901,7 @@ impl eframe::App for SimpleAppManagerApp {
                         self.tray.is_some(),
                         self.tray_fallback_reason.as_deref(),
                         &mut self.settings_state,
+                        &self_update_status,
                     );
                     match act {
                         SettingsAction::None => {}
@@ -1491,6 +1918,20 @@ impl eframe::App for SimpleAppManagerApp {
                         }
                         SettingsAction::RefreshRunners => {
                             self.start_background_scan(ctx);
+                        }
+                        SettingsAction::CheckSelfUpdates => {
+                            self.start_self_update_check(ctx, true);
+                        }
+                        SettingsAction::ApplySelfUpdate => {
+                            self.start_self_appimage_update(ctx);
+                        }
+                        SettingsAction::RestartAfterSelfUpdate => {
+                            self.restart_after_self_update(ctx);
+                        }
+                        SettingsAction::OpenReleasesUrl(url) => {
+                            if let Err(e) = open_url_in_browser(&url) {
+                                self.set_toast(e, ToastLevel::Error);
+                            }
                         }
                     }
                 }
@@ -1513,6 +1954,39 @@ impl eframe::App for SimpleAppManagerApp {
                 LauncherEditorAction::RemoveLauncher => self.apply_launcher_editor_remove(),
                 LauncherEditorAction::Cancel => {
                     self.launcher_editor = None;
+                }
+            }
+        }
+
+        // Downloads -> ~/Applications Move Confirmation Modal
+        if let Some(prompt) = self.move_appimage_prompt.take() {
+            match show_move_appimage_prompt(ctx, lang, &prompt) {
+                MoveAppImageAction::None => {
+                    self.move_appimage_prompt = Some(prompt);
+                }
+                MoveAppImageAction::MoveAndCreate => {
+                    let target_dir = prompt.target_dir;
+                    match prompt.pending {
+                        PendingLauncherCreation::FromEditor(editor) => {
+                            self.finalize_launcher_editor_save(*editor, Some(&target_dir));
+                        }
+                        PendingLauncherCreation::FromRegisterLocal(app) => {
+                            self.finalize_register_local_appimage(*app, true, Some(&target_dir));
+                        }
+                    }
+                }
+                MoveAppImageAction::KeepInDownloadsAndCreate => match prompt.pending {
+                    PendingLauncherCreation::FromEditor(editor) => {
+                        self.finalize_launcher_editor_save(*editor, None);
+                    }
+                    PendingLauncherCreation::FromRegisterLocal(app) => {
+                        self.finalize_register_local_appimage(*app, true, None);
+                    }
+                },
+                MoveAppImageAction::Cancel => {
+                    if let PendingLauncherCreation::FromEditor(editor) = prompt.pending {
+                        self.launcher_editor = Some(*editor);
+                    }
                 }
             }
         }

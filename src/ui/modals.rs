@@ -1011,3 +1011,94 @@ pub fn show_about_license_view(
 
     action
 }
+
+/// Deferred launcher creation payload awaiting user confirmation to move a Downloads AppImage.
+pub enum PendingLauncherCreation {
+    FromEditor(Box<LauncherEditorState>),
+    FromRegisterLocal(Box<ManagedApp>),
+}
+
+/// Modal state asking whether to relocate an AppImage from Downloads into `~/Applications`.
+pub struct MoveAppImagePromptState {
+    pub app_name: String,
+    pub current_path: PathBuf,
+    pub target_dir: PathBuf,
+    pub target_path: PathBuf,
+    pub pending: PendingLauncherCreation,
+}
+
+pub enum MoveAppImageAction {
+    None,
+    MoveAndCreate,
+    KeepInDownloadsAndCreate,
+    Cancel,
+}
+
+pub fn show_move_appimage_prompt(
+    ctx: &egui::Context,
+    lang: Language,
+    state: &MoveAppImagePromptState,
+) -> MoveAppImageAction {
+    let mut action = MoveAppImageAction::None;
+
+    egui::Window::new(t(lang, TextKey::MoveAppImageModalTitle))
+        .collapsible(false)
+        .resizable(false)
+        .default_width(520.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(RichText::new(&state.app_name).size(15.0).strong());
+            ui.add_space(6.0);
+            ui.label(t(lang, TextKey::MoveAppImageModalBody));
+            ui.add_space(8.0);
+
+            egui::Frame::group(ui.style())
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{}:", t(lang, TextKey::MoveAppImageCurrentLabel)))
+                            .small()
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(state.current_path.to_string_lossy().as_ref())
+                            .small()
+                            .monospace(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("{}:", t(lang, TextKey::MoveAppImageTargetLabel)))
+                            .small()
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(state.target_path.to_string_lossy().as_ref())
+                            .small()
+                            .monospace()
+                            .color(Color32::from_rgb(16, 185, 129)),
+                    );
+                });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(t(lang, TextKey::BtnCancel)).clicked() {
+                    action = MoveAppImageAction::Cancel;
+                }
+                if ui
+                    .button(t(lang, TextKey::BtnKeepAndCreateLauncher))
+                    .clicked()
+                {
+                    action = MoveAppImageAction::KeepInDownloadsAndCreate;
+                }
+                if ui
+                    .button(RichText::new(t(lang, TextKey::BtnMoveAndCreateLauncher)).strong())
+                    .clicked()
+                {
+                    action = MoveAppImageAction::MoveAndCreate;
+                }
+            });
+        });
+
+    action
+}

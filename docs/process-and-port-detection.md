@@ -6,11 +6,15 @@ Simple App Manager monitors both applications launched from its own UI/shortcuts
 
 ## 1. Root PID Resolution & Process Subtree Tracking
 
-When polling processes via `sysinfo::System::refresh_processes`:
+When polling processes via `sysinfo::System::refresh_processes_specifics` using `ProcessRefreshKind` with explicit `with_cmd(UpdateKind::Always)` and `with_environ(UpdateKind::OnlyIfNotSet)` (required so `proc.cmd()` and `proc.environ()` are populated even for processes started prior to Simple App Manager):
 
-1. **In-Memory Tracked PIDs:** Any process spawned via `ProcessManager::launch_app` is recorded in `tracked_pids[app.id]` and persisted to `<pid_dir>/<slug>.pid`.
+1. **In-Memory Tracked PIDs:** Any process spawned via `ProcessManager::launch_app` (after stripping any inherited `APPIMAGE`/`APPDIR`/`OWD`/`ARGV0` mount variables) is recorded in `tracked_pids[app.id]` and persisted to `<pid_dir>/<slug>.pid`.
 2. **Wrapper Runtime PID Files:** Linux `.desktop` wrappers write `echo $$ > <pid_dir>/<slug>.pid` prior to `exec`, preserving PID tracking even when an app is started from the OS application menu.
-3. **Heuristic Process Matching:** If neither an active tracked PID nor a valid PID file exists, `find_heuristic_root_pid` scans process command lines (`proc.cmd()`) and executable paths (`proc.exe()`) for the AppImage filename/path or JS runner + package/binary name, picking the oldest ancestor process.
+3. **Heuristic Process Matching (`find_heuristic_root_pid` / `process_matches_app`):** When an app or standalone launcher was already running before Simple App Manager opened, `process_matches_app` matches:
+   - Adopted wrapper paths or basenames in `proc.cmd()` / `proc.exe()`.
+   - For **AppImages**, `APPIMAGE=` environment variables (exact, canonicalized, or filename match—essential because mounted AppImages run from `/tmp/.mount_*`), as well as `cmd()`/`exe()` paths.
+   - For **JS Runners**, normalized forward-slash `npm`/`npx`/`bunx`/`pnpm`/`node`/`deno` command lines (including `process.title` rewrites), `npm_package_name=` environment variables, or executable names (excluding Simple App Manager's own PID).
+   - Multi-process matches pick the oldest topmost ancestor via `select_topmost_matched_pid`.
 4. **BFS Subtree Expansion (`collect_descendant_pids`):** Builds a `parent_pid -> children` map across all running OS processes and performs a breadth-first traversal starting from the root PID. This accurately aggregates RAM (`info.memory()`), CPU, and child worker sockets spawned by `npx` → `sh` → `node` or AppImage AppRun wrappers.
 
 ---

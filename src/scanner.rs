@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use directories::{BaseDirs, UserDirs};
 use serde_json::Value;
+#[cfg(target_os = "linux")]
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use walkdir::WalkDir;
 
 #[cfg(not(target_os = "linux"))]
@@ -376,10 +378,20 @@ pub fn default_appimage_folders() -> Vec<PathBuf> {
             home.join(".local/bin"),
         ];
         if let Some(dl) = user.download_dir() {
-            if !out.contains(&dl.to_path_buf()) {
-                out.push(dl.to_path_buf());
+            let dl_buf = dl.to_path_buf();
+            if !out.contains(&dl_buf) {
+                out.push(dl_buf);
             }
-        } else {
+        }
+        for cand in [home.join("Downloads"), home.join("Scaricati")] {
+            if cand.is_dir() && !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+        if user.download_dir().is_none()
+            && !out.contains(&home.join("Downloads"))
+            && !out.contains(&home.join("Scaricati"))
+        {
             out.push(home.join("Downloads"));
         }
         out
@@ -388,6 +400,61 @@ pub fn default_appimage_folders() -> Vec<PathBuf> {
     {
         Vec::new()
     }
+}
+
+/// Dedicated per-user Applications folder (`~/Applications`).
+pub fn dedicated_applications_dir() -> PathBuf {
+    UserDirs::new()
+        .map(|u| u.home_dir().join("Applications"))
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications")))
+        .unwrap_or_else(|| PathBuf::from("Applications"))
+}
+
+/// Candidate Downloads directories across Linux/macOS locales (XDG `download_dir`, `~/Downloads`, `~/Scaricati`).
+pub fn download_candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(user) = UserDirs::new() {
+        if let Some(dl) = user.download_dir() {
+            dirs.push(dl.to_path_buf());
+        }
+        let home = user.home_dir();
+        dirs.push(home.join("Downloads"));
+        dirs.push(home.join("Scaricati"));
+    } else if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join("Downloads"));
+        dirs.push(home.join("Scaricati"));
+    }
+    let mut seen = HashSet::new();
+    dirs.retain(|p| seen.insert(p.clone()));
+    dirs
+}
+
+/// Returns `true` if `path` resides inside any directory in `dirs`.
+pub fn is_path_inside_any_dir(path: &Path, dirs: &[PathBuf]) -> bool {
+    for dir in dirs {
+        if path.starts_with(dir) {
+            return true;
+        }
+        if let Ok(canon_dir) = fs::canonicalize(dir) {
+            if let Ok(canon_path) = fs::canonicalize(path) {
+                if canon_path.starts_with(&canon_dir) {
+                    return true;
+                }
+            } else if let Some(parent) = path.parent() {
+                if let Ok(canon_parent) = fs::canonicalize(parent) {
+                    if canon_parent.starts_with(&canon_dir) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path` is inside a recognized Downloads folder.
+pub fn is_path_in_downloads_dir(path: &Path) -> bool {
+    is_path_inside_any_dir(path, &download_candidate_dirs())
 }
 
 /// Default npm `_npx` cache directories across Linux, macOS & Windows.
@@ -601,6 +668,54 @@ fn read_global_pkg_dir(pkg_dir: &Path, runner: JsRunnerKind) -> Option<ManagedAp
     })
 }
 
+fn build_appimage_entry(path: PathBuf) -> Option<ManagedApp> {
+    if !path.is_file() {
+        return None;
+    }
+    let is_appimage = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+    if !is_appimage {
+        return None;
+    }
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("AppImage");
+    let display_name = clean_appimage_display_name(filename);
+    let id = format!("appimage:{}", slugify(filename));
+    let fname_lower = filename.to_ascii_lowercase();
+    let update = if fname_lower.starts_with("simpleappmanager")
+        || fname_lower.starts_with("simple-app-manager")
+    {
+        UpdateConfig {
+            update_url: Some(crate::updater::SELF_UPDATE_REPO_URL.to_string()),
+            ..UpdateConfig::default()
+        }
+    } else {
+        UpdateConfig::default()
+    };
+
+    Some(ManagedApp {
+        id,
+        name: display_name,
+        description: format!("AppImage ({})", path.display()),
+        kind: AppKind::AppImage {
+            path,
+            extra_args: Vec::new(),
+            working_dir: None,
+        },
+        launcher: None,
+        icon_path: None,
+        update,
+        discovered_source: DiscoverySource::AppImageFolder,
+        favorite: false,
+        custom_port: None,
+        notes: String::new(),
+    })
+}
+
 /// Scans configured AppImage folders up to depth 2 for `.AppImage` files.
 pub fn scan_appimage_folders(folders: &[PathBuf]) -> Vec<ManagedApp> {
     let mut apps = Vec::new();
@@ -631,30 +746,50 @@ pub fn scan_appimage_folders(folders: &[PathBuf]) -> Vec<ManagedApp> {
             if !seen_paths.insert(canonical) {
                 continue;
             }
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("AppImage");
-            let display_name = clean_appimage_display_name(filename);
-            let id = format!("appimage:{}", slugify(filename));
+            if let Some(app) = build_appimage_entry(path.to_path_buf()) {
+                apps.push(app);
+            }
+        }
+    }
 
-            apps.push(ManagedApp {
-                id,
-                name: display_name,
-                description: format!("AppImage ({})", path.display()),
-                kind: AppKind::AppImage {
-                    path: path.to_path_buf(),
-                    extra_args: Vec::new(),
-                    working_dir: None,
-                },
-                launcher: None,
-                icon_path: None,
-                update: UpdateConfig::default(),
-                discovered_source: DiscoverySource::AppImageFolder,
-                favorite: false,
-                custom_port: None,
-                notes: String::new(),
-            });
+    apps
+}
+
+/// Discovers already-running `.AppImage` files on Linux from running process `APPIMAGE` env vars.
+#[cfg(target_os = "linux")]
+pub fn scan_running_appimages() -> Vec<ManagedApp> {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_environ(UpdateKind::OnlyIfNotSet),
+    );
+    let mut apps = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    for proc_info in sys.processes().values() {
+        let environ: Vec<String> = proc_info
+            .environ()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let Some(raw_path) = crate::process_manager::extract_env_value(&environ, "APPIMAGE") else {
+            continue;
+        };
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if !path.is_file() {
+            continue;
+        }
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen_paths.insert(canonical) {
+            continue;
+        }
+        if let Some(app) = build_appimage_entry(path) {
+            apps.push(app);
         }
     }
 
@@ -1074,6 +1209,10 @@ pub fn scan_all(
         }
     }
     discovered.extend(scan_appimage_folders(&folders));
+    #[cfg(target_os = "linux")]
+    {
+        discovered.extend(scan_running_appimages());
+    }
 
     let merged = merge_discovered_apps(existing_apps, discovered, launcher_paths);
     (merged, runners)
@@ -1326,5 +1465,29 @@ mod tests {
             Some(desktop_path.as_path())
         );
         assert_eq!(merged[0].kind.extra_args(), &["web".to_string()]);
+    }
+
+    #[test]
+    fn detects_paths_inside_downloads_directories() {
+        let dir = TempDir::new().unwrap();
+        let downloads = dir.path().join("Downloads");
+        let scaricati = dir.path().join("Scaricati");
+        let nested = scaricati.join("subfolder");
+        let apps = dir.path().join("Applications");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&apps).unwrap();
+
+        let dl_file = downloads.join("A.AppImage");
+        let it_nested_file = nested.join("B.AppImage");
+        let app_file = apps.join("C.AppImage");
+        fs::write(&dl_file, b"a").unwrap();
+        fs::write(&it_nested_file, b"b").unwrap();
+        fs::write(&app_file, b"c").unwrap();
+
+        let dirs = vec![downloads, scaricati];
+        assert!(is_path_inside_any_dir(&dl_file, &dirs));
+        assert!(is_path_inside_any_dir(&it_nested_file, &dirs));
+        assert!(!is_path_inside_any_dir(&app_file, &dirs));
     }
 }

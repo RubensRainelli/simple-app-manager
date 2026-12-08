@@ -18,16 +18,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use sysinfo::{Pid, ProcessesToUpdate, Signal, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
 use crate::launcher::make_executable;
-use crate::models::{AppKind, JsRunnerKind, ManagedApp, RunnerStatus, RunningAppState};
+use crate::models::{
+    strip_explicit_version, AppKind, JsRunnerKind, ManagedApp, RunnerStatus, RunningAppState,
+};
 use crate::storage::{atomic_write, read_pid_files_from_dir};
 
 /// Preferred local HTTP/Web UI ports ordered by common web tool conventions.
 const PREFERRED_WEB_PORTS: &[u16] = &[
     3000, 5173, 8080, 8000, 4173, 4200, 8888, 7860, 11434, 8081, 3001, 5000, 9000, 4000, 80,
 ];
+
+fn process_refresh_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::nothing()
+        .with_memory()
+        .with_cpu()
+        .with_exe(UpdateKind::OnlyIfNotSet)
+        .with_cmd(UpdateKind::Always)
+        .with_environ(UpdateKind::OnlyIfNotSet)
+}
 
 /// Tracks launched processes, scans system process trees, detects local TCP ports, and handles Stop/Kill.
 pub struct ProcessManager {
@@ -39,7 +50,7 @@ pub struct ProcessManager {
 impl ProcessManager {
     pub fn new(pid_dir: PathBuf) -> Self {
         let mut system = System::new();
-        system.refresh_processes(ProcessesToUpdate::All, true);
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh_kind());
         Self {
             system,
             tracked_pids: HashMap::new(),
@@ -107,6 +118,10 @@ impl ProcessManager {
         };
 
         cmd.env("PATH", enriched_path)
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env_remove("OWD")
+            .env_remove("ARGV0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -136,7 +151,11 @@ impl ProcessManager {
         &mut self,
         apps: &[ManagedApp],
     ) -> HashMap<String, RunningAppState> {
-        self.system.refresh_processes(ProcessesToUpdate::All, true);
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            process_refresh_kind(),
+        );
         let procs = self.system.processes();
 
         // Build parent -> children map for BFS descendant tree discovery
@@ -242,7 +261,11 @@ impl ProcessManager {
         state: &RunningAppState,
         force: bool,
     ) -> Result<(), String> {
-        self.system.refresh_processes(ProcessesToUpdate::All, true);
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            process_refresh_kind(),
+        );
         let procs = self.system.processes();
         let mut killed_any = false;
 
@@ -349,29 +372,67 @@ pub fn cmd_arg_matches_binary(arg: &str, bin: &str) -> bool {
     false
 }
 
-fn find_heuristic_root_pid(
+/// Extracts the value for `key` from `KEY=VALUE` environment variable strings.
+pub fn extract_env_value<'a>(environ: &'a [String], key: &str) -> Option<&'a str> {
+    environ.iter().find_map(|entry| {
+        let (k, v) = entry.split_once('=')?;
+        if k == key {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+/// Picks the topmost ancestor PID among `(pid, parent_pid, start_time)` candidates, breaking ties by `(start_time, pid)`.
+pub fn select_topmost_matched_pid(matched: &[(u32, Option<u32>, u64)]) -> Option<u32> {
+    if matched.is_empty() {
+        return None;
+    }
+    let matched_set: HashSet<u32> = matched.iter().map(|&(pid, _, _)| pid).collect();
+    let mut roots: Vec<(u32, u64)> = matched
+        .iter()
+        .filter_map(|&(pid, parent, start_time)| {
+            let parent_is_matched = match parent {
+                Some(p) => matched_set.contains(&p),
+                None => false,
+            };
+            if !parent_is_matched {
+                Some((pid, start_time))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if roots.is_empty() {
+        roots = matched.iter().map(|&(pid, _, st)| (pid, st)).collect();
+    }
+
+    roots.sort_by(|(pid_a, st_a), (pid_b, st_b)| st_a.cmp(st_b).then_with(|| pid_a.cmp(pid_b)));
+    roots.first().map(|(pid, _)| *pid)
+}
+
+/// Evaluates whether a running OS process matches `app` via wrapper script, `APPIMAGE` env, JS runner cmdline, or binary name.
+#[allow(clippy::too_many_arguments)]
+pub fn process_matches_app(
     app: &ManagedApp,
-    procs: &HashMap<Pid, sysinfo::Process>,
-) -> Option<u32> {
-    let mut candidates: Vec<(u32, u64)> = Vec::new();
-    let wrapper_script = app
+    pid: u32,
+    self_pid: u32,
+    proc_name: &str,
+    exe_str: &str,
+    cmd_args: &[String],
+    environ: &[String],
+) -> bool {
+    if matches!(app.kind, AppKind::JsRunner { .. }) && pid == self_pid {
+        return false;
+    }
+
+    let wrapper_match = app
         .launcher
         .as_ref()
-        .and_then(|l| l.wrapper_script.as_ref());
-
-    for (pid, proc_info) in procs {
-        let cmd_args: Vec<String> = proc_info
-            .cmd()
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
-        let cmd_joined = cmd_args.join(" ");
-        let exe_str = proc_info
-            .exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-
-        let wrapper_match = wrapper_script.is_some_and(|ws| {
+        .and_then(|l| l.wrapper_script.as_ref())
+        .is_some_and(|ws| {
             let ws_str = ws.to_string_lossy();
             let ws_name = ws.file_name().and_then(|n| n.to_str()).unwrap_or("");
             (!ws_str.is_empty() && exe_str == ws_str.as_ref())
@@ -381,41 +442,136 @@ fn find_heuristic_root_pid(
                 })
         });
 
-        let kind_match = match &app.kind {
-            AppKind::AppImage { path, .. } => {
-                let full = path.to_string_lossy();
-                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                (!full.is_empty()
-                    && (cmd_joined.contains(full.as_ref()) || exe_str.contains(full.as_ref())))
-                    || (!fname.is_empty() && cmd_joined.contains(fname))
-            }
-            AppKind::JsRunner {
-                runner,
-                package,
-                binary_name,
-                ..
-            } => {
-                let runner_name = runner.executable_name();
-                let has_pkg = cmd_joined.contains(package.as_str());
-                let has_runner = cmd_args
-                    .iter()
-                    .any(|arg| cmd_arg_matches_binary(arg, runner_name))
-                    || cmd_joined.contains(runner_name);
-                let has_bin = binary_name.as_ref().is_some_and(|b| {
-                    !b.is_empty() && cmd_args.iter().any(|arg| cmd_arg_matches_binary(arg, b))
-                });
-                (has_runner && has_pkg) || (has_pkg && cmd_joined.contains("node")) || has_bin
-            }
-        };
+    if wrapper_match {
+        return true;
+    }
 
-        if wrapper_match || kind_match {
-            candidates.push((pid.as_u32(), proc_info.start_time()));
+    let cmd_joined = cmd_args.join(" ");
+    match &app.kind {
+        AppKind::AppImage { path, .. } => {
+            let full = path.to_string_lossy();
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+            let appimage_env_match = extract_env_value(environ, "APPIMAGE").is_some_and(|val| {
+                let val_trimmed = val.trim();
+                if val_trimmed.is_empty() {
+                    return false;
+                }
+                let env_path = Path::new(val_trimmed);
+                if env_path == path.as_path() || (!full.is_empty() && val_trimmed == full.as_ref())
+                {
+                    return true;
+                }
+                if let (Ok(ca), Ok(cb)) = (fs::canonicalize(env_path), fs::canonicalize(path)) {
+                    if ca == cb {
+                        return true;
+                    }
+                }
+                !fname.is_empty()
+                    && env_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|ef| ef.eq_ignore_ascii_case(fname))
+            });
+
+            let cmd_or_exe_match = (!full.is_empty()
+                && (cmd_joined.contains(full.as_ref()) || exe_str.contains(full.as_ref())))
+                || (!fname.is_empty() && (cmd_joined.contains(fname) || exe_str.contains(fname)));
+
+            appimage_env_match || cmd_or_exe_match
+        }
+        AppKind::JsRunner {
+            runner,
+            package,
+            binary_name,
+            ..
+        } => {
+            let runner_name = runner.executable_name();
+            let base_pkg = strip_explicit_version(package.trim());
+            let cmd_norm = cmd_joined.replace('\\', "/");
+            let has_pkg = !base_pkg.is_empty() && cmd_norm.contains(base_pkg);
+
+            let runtimes = [
+                "npx",
+                "npm",
+                "bunx",
+                "bun",
+                "pnpx",
+                "pnpm",
+                "node",
+                "nodejs",
+                "deno",
+                runner_name,
+            ];
+            let exe_base = Path::new(exe_str)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(proc_name);
+            let has_runtime = cmd_args
+                .iter()
+                .flat_map(|arg| arg.split_whitespace())
+                .any(|tok| runtimes.iter().any(|rt| cmd_arg_matches_binary(tok, rt)))
+                || runtimes.iter().any(|rt| {
+                    cmd_arg_matches_binary(exe_base, rt) || cmd_arg_matches_binary(proc_name, rt)
+                });
+
+            let has_npm_pkg_env = !base_pkg.is_empty()
+                && extract_env_value(environ, "npm_package_name")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case(base_pkg));
+
+            let has_bin = binary_name.as_ref().is_some_and(|b| {
+                !b.is_empty()
+                    && (cmd_args.iter().any(|arg| cmd_arg_matches_binary(arg, b))
+                        || cmd_arg_matches_binary(proc_name, b))
+            });
+
+            (has_pkg && has_runtime) || has_npm_pkg_env || has_bin
+        }
+    }
+}
+
+fn find_heuristic_root_pid(
+    app: &ManagedApp,
+    procs: &HashMap<Pid, sysinfo::Process>,
+) -> Option<u32> {
+    let self_pid = std::process::id();
+    let mut candidates: Vec<(u32, Option<u32>, u64)> = Vec::new();
+
+    for (pid, proc_info) in procs {
+        let cmd_args: Vec<String> = proc_info
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let environ: Vec<String> = proc_info
+            .environ()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let proc_name = proc_info.name().to_string_lossy();
+        let exe_str = proc_info
+            .exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        if process_matches_app(
+            app,
+            pid.as_u32(),
+            self_pid,
+            &proc_name,
+            &exe_str,
+            &cmd_args,
+            &environ,
+        ) {
+            candidates.push((
+                pid.as_u32(),
+                proc_info.parent().map(|p| p.as_u32()),
+                proc_info.start_time(),
+            ));
         }
     }
 
-    // Prefer the oldest matching ancestor process
-    candidates.sort_by_key(|(_, start_time)| *start_time);
-    candidates.first().map(|(pid, _)| *pid)
+    select_topmost_matched_pid(&candidates)
 }
 
 /// Parses `"socket:[12345]"` symlink targets from `/proc/<pid>/fd/*`.
@@ -599,5 +755,147 @@ mod tests {
         assert!(cmd_arg_matches_binary(r"C:\Users\u\dsh.CMD", "dsh"));
         assert!(!cmd_arg_matches_binary("/usr/sbin/sshd", "dsh"));
         assert!(!cmd_arg_matches_binary("--model=dsh-pro", "dsh"));
+    }
+
+    #[test]
+    fn matches_preexisting_appimage_via_appimage_env_and_picks_topmost_ancestor() {
+        let app = ManagedApp {
+            id: "appimage:obsidian-1-7-7-appimage".to_string(),
+            name: "Obsidian".to_string(),
+            description: String::new(),
+            kind: AppKind::AppImage {
+                path: PathBuf::from("/home/u/Downloads/Obsidian-1.7.7.AppImage"),
+                extra_args: Vec::new(),
+                working_dir: None,
+            },
+            launcher: None,
+            icon_path: None,
+            update: crate::models::UpdateConfig::default(),
+            discovered_source: crate::models::DiscoverySource::AppImageFolder,
+            favorite: false,
+            custom_port: None,
+            notes: String::new(),
+        };
+
+        assert!(process_matches_app(
+            &app,
+            2001,
+            9999,
+            "obsidian",
+            "/tmp/.mount_Obsidi123/usr/bin/obsidian",
+            &[
+                "/tmp/.mount_Obsidi123/usr/bin/obsidian".to_string(),
+                "--no-sandbox".to_string(),
+            ],
+            &["APPIMAGE=/home/u/Downloads/Obsidian-1.7.7.AppImage".to_string()],
+        ));
+
+        assert!(!process_matches_app(
+            &app,
+            2002,
+            9999,
+            "bash",
+            "/usr/bin/bash",
+            &["bash".to_string()],
+            &[],
+        ));
+
+        let picked = select_topmost_matched_pid(&[
+            (2005, Some(2001), 1700000000),
+            (2001, Some(1000), 1700000000),
+        ]);
+        assert_eq!(picked, Some(2001));
+    }
+
+    #[test]
+    fn matches_preexisting_npx_and_npm_exec_processes() {
+        let app = ManagedApp {
+            id: "js:npx:@deepseek-ai/dsh".to_string(),
+            name: "DeepSeek Harness".to_string(),
+            description: String::new(),
+            kind: AppKind::JsRunner {
+                runner: JsRunnerKind::Npx,
+                package: "@deepseek-ai/dsh".to_string(),
+                version_spec: crate::models::VersionSpec::Default,
+                extra_args: vec!["web".to_string()],
+                binary_name: Some("dsh".to_string()),
+                working_dir: None,
+            },
+            launcher: None,
+            icon_path: None,
+            update: crate::models::UpdateConfig::default(),
+            discovered_source: crate::models::DiscoverySource::SystemLauncher,
+            favorite: false,
+            custom_port: None,
+            notes: String::new(),
+        };
+
+        // Self PID must never match JS apps
+        assert!(!process_matches_app(
+            &app,
+            9999,
+            9999,
+            "node",
+            "/usr/bin/node",
+            &[
+                "npm".to_string(),
+                "exec".to_string(),
+                "@deepseek-ai/dsh".to_string()
+            ],
+            &[],
+        ));
+
+        // Direct npm exec spawned outside SAM
+        assert!(process_matches_app(
+            &app,
+            3001,
+            9999,
+            "npm",
+            "/usr/bin/npm",
+            &[
+                "npm".to_string(),
+                "exec".to_string(),
+                "@deepseek-ai/dsh".to_string(),
+                "web".to_string(),
+            ],
+            &[],
+        ));
+
+        // Node running inside cached _npx directory
+        assert!(process_matches_app(
+            &app,
+            3002,
+            9999,
+            "node",
+            "/usr/bin/node",
+            &[
+                "node".to_string(),
+                "/home/u/.npm/_npx/abc/node_modules/@deepseek-ai/dsh/cli.js".to_string(),
+                "web".to_string(),
+            ],
+            &[],
+        ));
+
+        // Process exposing npm_package_name environment variable
+        assert!(process_matches_app(
+            &app,
+            3003,
+            9999,
+            "node",
+            "/usr/bin/node",
+            &["node".to_string(), "server.js".to_string()],
+            &["npm_package_name=@deepseek-ai/dsh".to_string()],
+        ));
+
+        // Process whose Linux process.title rewrites cmd[0] into a single spaced string
+        assert!(process_matches_app(
+            &app,
+            3004,
+            9999,
+            "npm exec @deeps",
+            "",
+            &["npm exec @deepseek-ai/dsh web".to_string()],
+            &[],
+        ));
     }
 }

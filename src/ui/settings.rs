@@ -13,17 +13,30 @@
  * The full license can be found in the LICENSE file.
  */
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText, ScrollArea};
 
-use crate::i18n::{t, TextKey};
+use crate::i18n::{self, self_update_available_text, self_update_ready_text, t, TextKey};
 use crate::models::{AppConfig, Language, LanguagePreference, RunnerStatus};
 use crate::scanner::default_appimage_folders;
+use crate::updater::{SelfUpdateInfo, SELF_UPDATE_REPO_URL};
 
 #[derive(Default)]
 pub struct SettingsViewState {
     pub manual_folder_input: String,
+}
+
+pub struct SelfUpdateUiStatus<'a> {
+    pub current_version: &'a str,
+    pub self_appimage_path: Option<&'a Path>,
+    pub checking: bool,
+    pub downloading: bool,
+    pub progress_bytes: u64,
+    pub progress_total: Option<u64>,
+    pub info: Option<&'a SelfUpdateInfo>,
+    pub ready_version: Option<&'a str>,
+    pub error: Option<&'a str>,
 }
 
 pub enum SettingsAction {
@@ -31,8 +44,13 @@ pub enum SettingsAction {
     ChangedAndRescan,
     ChangedOnly,
     RefreshRunners,
+    CheckSelfUpdates,
+    ApplySelfUpdate,
+    RestartAfterSelfUpdate,
+    OpenReleasesUrl(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_settings_view(
     ui: &mut egui::Ui,
     lang: Language,
@@ -41,6 +59,7 @@ pub fn show_settings_view(
     tray_active: bool,
     tray_fallback_reason: Option<&str>,
     state: &mut SettingsViewState,
+    self_update: &SelfUpdateUiStatus<'_>,
 ) -> SettingsAction {
     let mut action = SettingsAction::None;
 
@@ -89,7 +108,151 @@ pub fn show_settings_view(
 
             ui.add_space(10.0);
 
-            // 2. Tray & Browser Behavior
+            // 2. Simple App Manager Self-Update
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t(lang, TextKey::SectionSelfUpdate)).strong());
+                    ui.label(
+                        RichText::new(format!("(v{})", self_update.current_version))
+                            .small()
+                            .monospace()
+                            .weak(),
+                    );
+                });
+                ui.add_space(4.0);
+
+                if let Some(appimage_path) = self_update.self_appimage_path {
+                    ui.label(
+                        RichText::new(format!(
+                            "✓ {}: {}",
+                            t(lang, TextKey::SelfUpdateAppImageLabel),
+                            appimage_path.display()
+                        ))
+                        .color(Color32::from_rgb(16, 185, 129))
+                        .small(),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(t(lang, TextKey::SelfUpdateNonAppImageNote))
+                            .small()
+                            .weak(),
+                    );
+                }
+
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut config.check_self_updates_on_startup,
+                        t(lang, TextKey::FieldCheckSelfUpdates),
+                    )
+                    .changed()
+                {
+                    action = SettingsAction::ChangedOnly;
+                }
+
+                ui.add_space(6.0);
+                if let Some(ready_ver) = self_update.ready_version {
+                    ui.label(
+                        RichText::new(self_update_ready_text(lang, ready_ver))
+                            .color(Color32::from_rgb(16, 185, 129))
+                            .strong(),
+                    );
+                } else if let Some(info) = self_update.info {
+                    if info.is_update_available {
+                        ui.label(
+                            RichText::new(self_update_available_text(lang, &info.latest_version))
+                                .color(Color32::from_rgb(96, 165, 250))
+                                .strong(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(t(lang, TextKey::SelfUpdateUpToDate))
+                                .color(Color32::from_rgb(16, 185, 129))
+                                .small(),
+                        );
+                    }
+                }
+
+                if self_update.downloading {
+                    ui.add_space(4.0);
+                    let frac = self_update
+                        .progress_total
+                        .filter(|&tot| tot > 0)
+                        .map(|tot| (self_update.progress_bytes as f32 / tot as f32).clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!(
+                                "{} ({:.1} MB)",
+                                i18n::t(lang, TextKey::DownloadingLabel),
+                                self_update.progress_bytes as f64 / (1024.0 * 1024.0)
+                            ))
+                            .animate(true),
+                    );
+                }
+
+                if let Some(err) = self_update.error {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(err)
+                            .color(Color32::from_rgb(239, 68, 68))
+                            .small(),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let check_label = if self_update.checking {
+                        t(lang, TextKey::BtnCheckingUpdates)
+                    } else {
+                        t(lang, TextKey::BtnCheckSelfUpdates)
+                    };
+                    if ui
+                        .add_enabled(
+                            !self_update.checking && !self_update.downloading,
+                            egui::Button::new(check_label),
+                        )
+                        .clicked()
+                    {
+                        action = SettingsAction::CheckSelfUpdates;
+                    }
+
+                    if self_update.ready_version.is_some() {
+                        if ui
+                            .button(RichText::new(t(lang, TextKey::BtnRestartNow)).strong())
+                            .clicked()
+                        {
+                            action = SettingsAction::RestartAfterSelfUpdate;
+                        }
+                    } else if let Some(info) = self_update.info {
+                        if info.is_update_available
+                            && self_update.self_appimage_path.is_some()
+                            && info.appimage_download_url.is_some()
+                            && ui
+                                .add_enabled(
+                                    !self_update.downloading,
+                                    egui::Button::new(
+                                        RichText::new(t(lang, TextKey::BtnUpdateSelfNow)).strong(),
+                                    ),
+                                )
+                                .clicked()
+                        {
+                            action = SettingsAction::ApplySelfUpdate;
+                        }
+                        if ui.button(t(lang, TextKey::BtnOpenReleases)).clicked() {
+                            action = SettingsAction::OpenReleasesUrl(info.release_url.clone());
+                        }
+                    } else if ui.button(t(lang, TextKey::BtnOpenReleases)).clicked() {
+                        action = SettingsAction::OpenReleasesUrl(format!(
+                            "{SELF_UPDATE_REPO_URL}/releases"
+                        ));
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 3. Tray & Browser Behavior
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label(RichText::new(t(lang, TextKey::SectionBehavior)).strong());
                 ui.add_space(4.0);
@@ -137,7 +300,7 @@ pub fn show_settings_view(
 
             ui.add_space(10.0);
 
-            // 3. Monitored AppImage Folders
+            // 4. Monitored AppImage Folders
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label(RichText::new(t(lang, TextKey::SectionAppImageFolders)).strong());
                 ui.add_space(4.0);
@@ -195,7 +358,7 @@ pub fn show_settings_view(
 
             ui.add_space(10.0);
 
-            // 4. Detected JS Runners
+            // 5. Detected JS Runners
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t(lang, TextKey::SectionDetectedRunners)).strong());

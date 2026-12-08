@@ -311,6 +311,7 @@ pub struct AppConfig {
     pub poll_interval_ms: u64,
     pub preferred_runner: JsRunnerKind,
     pub theme_dark: bool,
+    pub check_self_updates_on_startup: bool,
     pub pefl_accepted_at: Option<u64>,
 }
 
@@ -324,6 +325,7 @@ impl Default for AppConfig {
             poll_interval_ms: 2000,
             preferred_runner: JsRunnerKind::Npx,
             theme_dark: true,
+            check_self_updates_on_startup: true,
             pefl_accepted_at: None,
         }
     }

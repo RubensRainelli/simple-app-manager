@@ -38,12 +38,27 @@ pub struct GitHubAsset {
     pub size: u64,
 }
 
+pub const SELF_UPDATE_REPO_URL: &str = "https://github.com/RubensRainelli/simple-app-manager";
+pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubRelease {
     #[serde(default)]
     tag_name: Option<String>,
     #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
     assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_url: String,
+    pub appimage_download_url: Option<String>,
+    pub is_update_available: bool,
+    pub self_appimage_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,8 +162,167 @@ fn build_http_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(120))
-        .user_agent("SimpleAppManager/0.1 (https://github.com/RubensRainelli/simple-app-manager)")
+        .user_agent(concat!(
+            "SimpleAppManager/",
+            env!("CARGO_PKG_VERSION"),
+            " (https://github.com/RubensRainelli/simple-app-manager)"
+        ))
         .build()
+}
+
+/// Appends `suffix` directly to a filename (preserving extensions cleanly for `.part`/`.bak`).
+pub fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Parses a SemVer string (`v0.2.0`, `0.2`, `0.2.0-rc1`) into `(major, minor, patch, is_prerelease)`.
+pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (core_plus, has_pre) = match trimmed.split_once('-') {
+        Some((c, pre)) => (c, !pre.trim().is_empty()),
+        None => (trimmed, false),
+    };
+    let core = core_plus.split('+').next().unwrap_or(core_plus);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts
+        .next()
+        .map(|s| s.parse::<u64>().ok())
+        .unwrap_or(Some(0))?;
+    let patch = parts
+        .next()
+        .map(|s| s.parse::<u64>().ok())
+        .unwrap_or(Some(0))?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, has_pre))
+}
+
+/// Returns `true` when `latest_tag` represents a strictly newer version than `current`.
+pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
+    let Some((cmaj, cmin, cpat, cpre)) = parse_semver_tuple(current) else {
+        return false;
+    };
+    let Some((lmaj, lmin, lpat, lpre)) = parse_semver_tuple(latest_tag) else {
+        return false;
+    };
+    match (lmaj, lmin, lpat).cmp(&(cmaj, cmin, cpat)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => cpre && !lpre,
+    }
+}
+
+/// Returns the running AppImage file path on Linux when launched via an AppImage runtime.
+pub fn current_self_appimage_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Queries GitHub Releases to check whether a newer Simple App Manager release is available.
+pub fn check_self_update(
+    current_version: &str,
+    self_appimage_path: Option<PathBuf>,
+) -> Result<SelfUpdateInfo, String> {
+    let agent = build_http_agent();
+    let api_url = "https://api.github.com/repos/RubensRainelli/simple-app-manager/releases/latest";
+    let resp = agent
+        .get(api_url)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("Failed checking Simple App Manager updates: {e}"))?;
+
+    let release: GitHubRelease = resp
+        .into_json()
+        .map_err(|e| format!("Failed parsing release metadata: {e}"))?;
+
+    let latest_version = release
+        .tag_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Latest GitHub release is missing tag_name".to_string())?;
+
+    let release_url = release
+        .html_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{SELF_UPDATE_REPO_URL}/releases/tag/{latest_version}"));
+
+    let appimage_download_url =
+        select_github_appimage_asset(&release.assets, std::env::consts::ARCH)
+            .map(|a| a.browser_download_url);
+
+    let is_update_available = is_newer_version(current_version, &latest_version);
+
+    Ok(SelfUpdateInfo {
+        current_version: current_version.to_string(),
+        latest_version,
+        release_url,
+        appimage_download_url,
+        is_update_available,
+        self_appimage_path,
+    })
+}
+
+/// Downloads and atomically replaces the currently running Simple App Manager `.AppImage` file.
+pub fn apply_self_appimage_update<F>(
+    download_url: &str,
+    self_appimage_path: &Path,
+    progress_cb: F,
+) -> Result<DownloadResult, String>
+where
+    F: Fn(u64, Option<u64>),
+{
+    let dest_dir = self_appimage_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    download_appimage(
+        download_url,
+        dest_dir,
+        Some(self_appimage_path),
+        progress_cb,
+    )
+}
+
+/// Launches the updated AppImage cleanly without inheriting the old SquashFS mount env vars.
+pub fn restart_self_appimage(appimage_path: &Path) -> Result<(), String> {
+    if !appimage_path.is_file() {
+        return Err(format!(
+            "Updated AppImage file not found: {}",
+            appimage_path.display()
+        ));
+    }
+    make_executable(appimage_path)?;
+    Command::new(appimage_path)
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("OWD")
+        .env_remove("ARGV0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "Failed launching updated AppImage {}: {e}",
+                appimage_path.display()
+            )
+        })?;
+    Ok(())
 }
 
 /// Resolves a direct download URL and filename (expanding GitHub repository URLs via Releases API).
@@ -231,7 +405,7 @@ where
         })?;
     }
 
-    let part_path = target_path.with_extension("AppImage.part");
+    let part_path = append_path_suffix(&target_path, ".part");
     let resp = agent
         .get(&download_url)
         .call()
@@ -271,7 +445,7 @@ where
 
     make_executable(&part_path)?;
 
-    let backup_path = target_path.with_extension("AppImage.bak");
+    let backup_path = append_path_suffix(&target_path, ".bak");
     let had_existing = target_path.exists();
     if had_existing {
         let _ = fs::remove_file(&backup_path);
@@ -500,6 +674,33 @@ mod tests {
                 .unwrap()
                 .name,
             "SingleTool.AppImage"
+        );
+    }
+
+    #[test]
+    fn compares_semver_tags_correctly() {
+        assert!(is_newer_version("0.1.2", "v0.2"));
+        assert!(is_newer_version("0.1.2", "v0.2.0"));
+        assert!(is_newer_version("0.1.2", "0.1.3"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
+        assert!(!is_newer_version("0.2.0", "v0.1.2"));
+        assert!(is_newer_version("0.2.0-rc1", "v0.2.0"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0-rc1"));
+    }
+
+    #[test]
+    fn appends_temp_and_backup_suffixes_cleanly() {
+        assert_eq!(
+            append_path_suffix(Path::new("/tmp/SimpleAppManager.AppImage"), ".part"),
+            PathBuf::from("/tmp/SimpleAppManager.AppImage.part")
+        );
+        assert_eq!(
+            append_path_suffix(Path::new("/tmp/SimpleAppManager"), ".part"),
+            PathBuf::from("/tmp/SimpleAppManager.part")
+        );
+        assert_eq!(
+            append_path_suffix(Path::new("/tmp/SimpleAppManager"), ".bak"),
+            PathBuf::from("/tmp/SimpleAppManager.bak")
         );
     }
 }

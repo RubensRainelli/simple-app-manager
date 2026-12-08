@@ -18,15 +18,16 @@ Built **100% in Rust** (no Electron, no Tauri, no WebView bloat), with an interf
 
 ### ✨ What Can You Do Without Opening a Terminal?
 
-- **Find your apps automatically:** Simple App Manager checks your common `AppImage` folders on Linux (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`), JS tool caches (`npx`, global npm/pnpm/bun packages), and pre-existing Linux `.desktop` launchers (`~/.local/share/applications/` + `~/.local/bin/` wrappers, automatically adopting existing names, icons, and flags), even when Node.js is installed through `nvm`, `fnm`, `volta`, `bun`, `pnpm`, or **Homebrew** on macOS.
-- **Add apps to your system menu with a custom icon:** Choose any `.png`, `.svg`, `.ico`, `.jpg`, or `.webp` icon when adding an app or by clicking the app's icon tile / **Edit Launcher**:
+- **Find your apps automatically (even if already running):** Simple App Manager checks your common `AppImage` folders on Linux (`~/Applications`, `~/Downloads`, `~/Scaricati`, `~/.local/bin`, `~/AppImages`), live running `.AppImage` and `npx`/`npm`/`bunx`/`pnpx` processes started before opening Simple App Manager, JS tool caches (`npx`, global npm/pnpm/bun packages), and pre-existing Linux `.desktop` launchers (`~/.local/share/applications/` + `~/.local/bin/` wrappers, automatically adopting existing names, icons, and flags), even when Node.js is installed through `nvm`, `fnm`, `volta`, `bun`, `pnpm`, or **Homebrew** on macOS.
+- **Add apps to your system menu with a custom icon (and keep Downloads tidy):** Choose any `.png`, `.svg`, `.ico`, `.jpg`, or `.webp` icon when adding an app or by clicking the app's icon tile / **Edit Launcher**. If you create a launcher for an AppImage stored in `Downloads`, Simple App Manager asks whether to move it cleanly into `~/Applications` first:
   - **Linux (X11 & Wayland):** desktop launcher + icon + executable wrapper.
   - **Windows:** Start Menu `.lnk` shortcut running silently without a flashing black console box.
   - **macOS (Apple Silicon & Intel):** native `.app` bundle inside `~/Applications/` so your JS tools appear right in Spotlight and Launchpad.
 - **One-click launch & Open in Browser:** When an app starts a local web interface (like `http://localhost:3000` or `http://localhost:5173`), Simple App Manager detects the local port automatically and offers an **Open in Browser** button (or opens it for you automatically).
 - **Control everything from the System Tray / Menu Bar:** Use the icon near your clock (Linux tray, Windows notification area, or macOS Menu Bar) to see running apps, open their web UIs in your browser, stop individual apps, or stop everything cleanly. If your desktop environment does not support a tray icon, Simple App Manager continues working normally in fallback mode.
-- **Optional, non-intrusive updates:**
-  - For **AppImages**, you can download an app from a direct link or GitHub Release page, or save an optional update link (`update_url`) to update it with one click whenever *you* decide.
+- **Optional updates & AppImage self-update:**
+  - For **Simple App Manager itself (Linux AppImage)**, check for new GitHub releases from the top notification banner or **Settings → Simple App Manager Updates**, replace the running `.AppImage` atomically in one click, and click **Restart Now**.
+  - For **managed AppImages**, you can download an app from a direct link or GitHub Release page, or save an optional update link (`update_url`) to update it with one click whenever *you* decide.
   - For **JS apps (`npx`, `bunx`, `pnpx`)**, choose whether to keep your cached/pinned version or always run `@latest`, plus an optional manual **Update** button. Nothing is ever updated behind your back.
 
 ### 📦 Installation
@@ -99,15 +100,16 @@ Scritto **100% in Rust** (senza Electron, Tauri o WebView pesanti), con interfac
 
 ### ✨ Cosa Puoi Fare Senza Aprire il Terminale?
 
-- **Rilevamento automatico delle tue app:** Simple App Manager controlla le cartelle classiche degli `AppImage` su Linux (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`), le cache/pacchetti JS (`npx`, pacchetti globali npm/pnpm/bun) e i launcher `.desktop` già creati su Linux (`~/.local/share/applications/` + wrapper in `~/.local/bin/`, adottando automaticamente nomi, icone e argomenti), trovando anche gli ambienti installati tramite `nvm`, `fnm`, `volta`, `bun`, `pnpm` oppure **Homebrew** su macOS.
-- **Aggiungi le app al menu di sistema con un'icona personalizzata:** Scegli qualsiasi icona `.png`, `.svg`, `.ico`, `.jpg` o `.webp` già in fase di aggiunta oppure cliccando sull'icona dell'app / su **Modifica Launcher**:
+- **Rilevamento automatico delle tue app (anche se già avviate):** Simple App Manager controlla le cartelle classiche degli `AppImage` su Linux (`~/Applications`, `~/Downloads`, `~/Scaricati`, `~/.local/bin`, `~/AppImages`), eventuali `.AppImage` e processi `npx`/`npm`/`bunx`/`pnpx` già in esecuzione prima dell'apertura dell'app, le cache/pacchetti JS (`npx`, pacchetti globali npm/pnpm/bun) e i launcher `.desktop` già creati su Linux (`~/.local/share/applications/` + wrapper in `~/.local/bin/`, adottando automaticamente nomi, icone e argomenti), trovando anche gli ambienti installati tramite `nvm`, `fnm`, `volta`, `bun`, `pnpm` oppure **Homebrew** su macOS.
+- **Aggiungi le app al menu di sistema con un'icona personalizzata (tenendo in ordine Download/Scaricati):** Scegli qualsiasi icona `.png`, `.svg`, `.ico`, `.jpg` o `.webp` già in fase di aggiunta oppure cliccando sull'icona dell'app / su **Modifica Launcher**. Se crei un launcher per un AppImage che si trova in `Downloads`/`Scaricati`, l'app ti chiede se spostarlo prima nella cartella dedicata `~/Applications`:
   - **Linux (X11 e Wayland):** launcher `.desktop` + icona + script wrapper.
   - **Windows:** collegamento `.lnk` nel Menu Start avviato in modo silenzioso senza finestre nere del prompt.
   - **macOS (Apple Silicon & Intel):** pacchetto nativo `.app` in `~/Applications/` così le app JS compaiono in Spotlight e Launchpad.
 - **Avvio con un clic e apertura nel browser:** Se un'app apre un'interfaccia web locale (es. `http://localhost:3000` o `http://localhost:5173`), Simple App Manager rileva automaticamente la porta locale e mostra il pulsante **Apri nel browser** (oppure lo apre subito al posto tuo).
 - **Controlla tutto dall'icona vicino all'orologio (System Tray / Barra dei Menu):** Vedi le app in esecuzione, apri la loro pagina nel browser, arresta una singola app o chiudile tutte. Se il tuo desktop non ha una barra tray attiva, Simple App Manager passa in modalità fallback sicura senza errori.
-- **Aggiornamenti opzionali e mai forzati:**
-  - Per gli **AppImage**, puoi scaricare un'app da un link diretto o da una pagina GitHub Release e salvare un link opzionale (`update_url`) per aggiornarla con un clic solo quando lo decidi tu.
+- **Aggiornamenti opzionali e auto-aggiornamento dell'AppImage:**
+  - Per **Simple App Manager stesso (AppImage Linux)**, verifica le nuove release su GitHub dal banner in alto o da **Impostazioni → Aggiornamenti Simple App Manager**, sostituisci l'`.AppImage` in uso con un clic e premi **Riavvia ora**.
+  - Per gli **AppImage gestiti**, puoi scaricare un'app da un link diretto o da una pagina GitHub Release e salvare un link opzionale (`update_url`) per aggiornarla con un clic solo quando lo decidi tu.
   - Per le **app JS (`npx`, `bunx`, `pnpx`)**, puoi scegliere tra versione locale/fissata oppure `@latest`, usando il pulsante manuale **Aggiorna** solo quando vuoi.
 
 ### 📦 Installazione

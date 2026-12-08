@@ -936,6 +936,51 @@ pub fn make_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Moves an AppImage file into `target_dir` safely (supporting cross-device copies) and ensures `+x`.
+pub fn move_appimage_to_dir(src: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    if !src.is_file() {
+        return Err(format!("AppImage file not found: {}", src.display()));
+    }
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| format!("Invalid AppImage filename: {}", src.display()))?;
+    fs::create_dir_all(target_dir).map_err(|e| {
+        format!(
+            "Failed creating destination folder {}: {e}",
+            target_dir.display()
+        )
+    })?;
+
+    let dest = target_dir.join(file_name);
+    if paths_match(src, &dest) {
+        make_executable(&dest)?;
+        return Ok(dest);
+    }
+
+    if fs::rename(src, &dest).is_err() {
+        let part = crate::updater::append_path_suffix(&dest, ".part");
+        fs::copy(src, &part).map_err(|e| {
+            let _ = fs::remove_file(&part);
+            format!("Failed copying AppImage to {}: {e}", dest.display())
+        })?;
+        make_executable(&part)?;
+        fs::rename(&part, &dest).map_err(|e| {
+            let _ = fs::remove_file(&part);
+            format!("Failed moving AppImage into {}: {e}", dest.display())
+        })?;
+        fs::remove_file(src).map_err(|e| {
+            format!(
+                "Copied AppImage to {} but failed removing source {}: {e}",
+                dest.display(),
+                src.display()
+            )
+        })?;
+    }
+
+    make_executable(&dest)?;
+    Ok(dest)
+}
+
 #[cfg(target_os = "linux")]
 fn refresh_linux_desktop_database(apps_dir: &Path) {
     let _ = Command::new("update-desktop-database")
@@ -2340,5 +2385,22 @@ mod tests {
         remove_launcher(&mut app, &paths).unwrap();
         assert!(app.launcher.is_none());
         assert!(detect_existing_launcher(&app, &paths).is_none());
+    }
+
+    #[test]
+    fn moves_appimage_from_downloads_to_applications() {
+        let dir = TempDir::new().unwrap();
+        let downloads = dir.path().join("Downloads");
+        let applications = dir.path().join("Applications");
+        fs::create_dir_all(&downloads).unwrap();
+
+        let src = downloads.join("MyTool-1.0.AppImage");
+        let payload = b"#!/bin/sh\necho appimage\n";
+        fs::write(&src, payload).unwrap();
+
+        let dest = move_appimage_to_dir(&src, &applications).unwrap();
+        assert_eq!(dest, applications.join("MyTool-1.0.AppImage"));
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), payload);
     }
 }

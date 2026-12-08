@@ -18,7 +18,8 @@ These directories are merged into an enriched `PATH` string (`build_enriched_pat
 - **`_npx` cache (`scan_npx_cache_dir`):** Inspects `$NPM_CONFIG_CACHE/_npx/*`, `~/.npm/_npx/*`, and platform cache directories, reading `dependencies` keys in each hash folder's `package.json` and resolving metadata/binaries from `node_modules/<pkg>/package.json`.
 - **Global JS packages (`scan_global_js_dir`):** Scans global `node_modules` (including `@scope/package` directories) and keeps packages exposing a `"bin"` string or object.
 - **Pre-existing Linux launchers (`discover_apps_from_linux_launchers`):** Scans `~/.local/share/applications/*.desktop` entries and referenced POSIX wrappers in `~/.local/bin/*`, adopting manually created `npx`/`bunx`/`pnpx` or `.AppImage` launchers alongside their custom icons, comments, working directories, and extra arguments without creating duplicates.
-- **AppImage folders (`scan_appimage_folders`, default on Linux):** Walks `~/Applications`, `~/AppImages`, `~/.local/bin`, `~/Downloads`, and user-configured folders up to depth 2, matching `.AppImage`/`.appimage` files and normalizing display titles (`clean_appimage_display_name`).
+- **AppImage folders (`scan_appimage_folders`, default on Linux):** Walks `~/Applications`, `~/AppImages`, `~/.local/bin`, `~/Downloads` / `~/Scaricati` / XDG `download_dir`, and user-configured folders up to depth 2, matching `.AppImage`/`.appimage` files and normalizing display titles (`clean_appimage_display_name`).
+- **Live running AppImages (`scan_running_appimages`, Linux):** Inspects `APPIMAGE` environment variables on active OS processes so even an `.AppImage` started from a custom folder before opening Simple App Manager is discovered and tracked automatically.
 
 ---
 
@@ -26,6 +27,7 @@ These directories are merged into an enriched `PATH` string (`build_enriched_pat
 
 ### Linux (`X11` & `Wayland`)
 When creating or editing a launcher (`create_or_update_launcher`), Simple App Manager preserves pre-existing adopted `.desktop` / wrapper file paths in-place when available (so manual launchers aren't duplicated as `sam-*`), or generates a new pair under slug `<slug>`:
+- **Downloads relocation prompt (`move_appimage_to_dir`):** When creating a new launcher for an AppImage located inside Downloads (`~/Downloads`, `~/Scaricati`, or XDG `download_dir`), a confirmation dialog asks whether to move the `.AppImage` into `~/Applications` (atomic rename with cross-device `.part` copy fallback + `chmod +x`) before writing the launcher pointing to its new path.
 1. **Icon preparation (`~/.local/share/icons/simple-app-manager/sam-<slug>.<ext>`):**
    - Copies a user-selected icon (`.png`, `.svg`, `.ico`, `.jpg`, `.webp`, skipping self-overwrite when editing in-place) if provided; otherwise
    - Safely runs `<appimage> --appimage-extract .DirIcon` inside a temporary directory with a 4-second timeout and resolves `.DirIcon` symlinks; otherwise
@@ -50,8 +52,9 @@ When creating or editing a launcher (`create_or_update_launcher`), Simple App Ma
 
 ---
 
-## 3. Optional Updates (`src/updater.rs`)
+## 3. Optional Updates & AppImage Self-Update (`src/updater.rs`)
 
 Updates are **strictly opt-in**:
-- **AppImages:** An optional `update_url` field accepts either a direct `.AppImage` URL or a GitHub repository/releases URL (`https://github.com/<owner>/<repo>`). GitHub URLs query `/releases/latest`, select the matching architecture asset (`x86_64` or `aarch64`), download to `.AppImage.part`, set `+x`, and atomically swap over the existing binary with `.bak` rollback protection.
+- **Managed AppImages:** An optional `update_url` field accepts either a direct `.AppImage` URL or a GitHub repository/releases URL (`https://github.com/<owner>/<repo>`). GitHub URLs query `/releases/latest`, select the matching architecture asset (`x86_64` or `aarch64`), download to `.AppImage.part`, set `+x`, and atomically swap over the existing binary with `.bak` rollback protection.
+- **Simple App Manager Self-Update:** `check_self_update()` queries `https://api.github.com/repos/RubensRainelli/simple-app-manager/releases/latest` (auto-checked at startup when `check_self_updates_on_startup` is enabled, or manually via **Settings → Simple App Manager Updates**) and compares SemVer versions (`is_newer_version`). When running from a Linux `.AppImage` (`$APPIMAGE`), the top notification banner and **Settings** card offer one-click **Update Now** (`apply_self_appimage_update`, atomic swap at `$APPIMAGE`) followed by **Restart Now** (`restart_self_appimage`, stripping `APPIMAGE`/`APPDIR`/`OWD`/`ARGV0` mount variables before spawning the new AppImage). Non-AppImage builds show a **View Release** link instead.
 - **JS Runners:** Users select `Default`, `Pinned(version)`, or `@latest` per app; clicking **Update** runs a non-persistent check/refresh without touching user-managed global installs unless requested.
