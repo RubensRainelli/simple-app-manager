@@ -20,8 +20,6 @@ use std::path::{Path, PathBuf};
 
 use directories::{BaseDirs, UserDirs};
 use serde_json::Value;
-#[cfg(target_os = "linux")]
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use walkdir::WalkDir;
 
 #[cfg(not(target_os = "linux"))]
@@ -34,8 +32,9 @@ use crate::launcher::{
     ParsedDesktopEntry, ParsedLauncherTarget,
 };
 use crate::models::{
-    slugify, strip_explicit_version, AppConfig, AppKind, DiscoverySource, JsRunnerKind,
-    LauncherInfo, ManagedApp, RunnerStatus, UpdateConfig, VersionSpec,
+    slugify, strip_explicit_version, AppConfig, AppKind, CliCheckStatus, DiscoverySource,
+    JsRunnerKind, LauncherInfo, ManagedApp, RunnerStatus, SystemDesktopApp, UpdateConfig,
+    VersionSpec,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +259,29 @@ pub fn collect_version_manager_bin_dirs() -> Vec<(PathBuf, String)> {
         }
     }
 
+    // Standard per-user & Linux CLI binary directories (e.g. lemond, cargo, custom tools)
+    if let Some(h) = &home {
+        for (rel, hint) in [
+            (".local/bin", "local-bin"),
+            (".cargo/bin", "cargo"),
+            ("bin", "home-bin"),
+        ] {
+            let p = h.join(rel);
+            if p.is_dir() {
+                dirs.push((p, hint.to_string()));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for sys_bin in ["/usr/local/bin", "/usr/bin"] {
+            let p = PathBuf::from(sys_bin);
+            if p.is_dir() {
+                dirs.push((p, "system".to_string()));
+            }
+        }
+    }
+
     // Deduplicate preserving first seen order
     let mut seen = HashSet::new();
     dirs.retain(|(p, _)| seen.insert(p.clone()));
@@ -342,6 +364,77 @@ pub fn detect_runners() -> Vec<RunnerStatus> {
     }
 
     statuses
+}
+
+/// Verifies whether a terminal CLI command or explicit binary path exists and is executable.
+pub fn verify_cli_command(command: &str, enriched_path: &str) -> CliCheckStatus {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return CliCheckStatus {
+            available: false,
+            resolved_path: None,
+            detail: "Empty command".to_string(),
+        };
+    }
+
+    let expanded: PathBuf = if let Some(rest) = trimmed.strip_prefix("~/") {
+        UserDirs::new()
+            .map(|u| u.home_dir().join(rest))
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else if let Some(rest) = trimmed.strip_prefix("~\\") {
+        UserDirs::new()
+            .map(|u| u.home_dir().join(rest))
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else if trimmed == "~" {
+        UserDirs::new()
+            .map(|u| u.home_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        if !expanded.is_file() {
+            return CliCheckStatus {
+                available: false,
+                resolved_path: None,
+                detail: format!("File not found: {}", expanded.display()),
+            };
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let is_exec = fs::metadata(&expanded)
+                .map(|m| (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false);
+            if !is_exec {
+                return CliCheckStatus {
+                    available: false,
+                    resolved_path: Some(expanded),
+                    detail: "File exists but is not executable (+x)".to_string(),
+                };
+            }
+        }
+        return CliCheckStatus {
+            available: true,
+            detail: expanded.to_string_lossy().into_owned(),
+            resolved_path: Some(expanded),
+        };
+    }
+
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match which::which_in(trimmed, Some(enriched_path), &cwd) {
+        Ok(found) => CliCheckStatus {
+            available: true,
+            detail: found.to_string_lossy().into_owned(),
+            resolved_path: Some(found),
+        },
+        Err(_) => CliCheckStatus {
+            available: false,
+            resolved_path: None,
+            detail: "Not found in PATH".to_string(),
+        },
+    }
 }
 
 fn find_executable_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -755,25 +848,36 @@ pub fn scan_appimage_folders(folders: &[PathBuf]) -> Vec<ManagedApp> {
     apps
 }
 
-/// Discovers already-running `.AppImage` files on Linux from running process `APPIMAGE` env vars.
+/// Discovers already-running `.AppImage` files on Linux by inspecting `/proc/<pid>/exe` and (only when mounted/AppImage) `/proc/<pid>/environ`.
 #[cfg(target_os = "linux")]
 pub fn scan_running_appimages() -> Vec<ManagedApp> {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_environ(UpdateKind::OnlyIfNotSet),
-    );
     let mut apps = Vec::new();
     let mut seen_paths = HashSet::new();
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
+        return apps;
+    };
 
-    for proc_info in sys.processes().values() {
-        let environ: Vec<String> = proc_info
-            .environ()
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
-        let Some(raw_path) = crate::process_manager::extract_env_value(&environ, "APPIMAGE") else {
+    for entry in proc_entries.flatten() {
+        let fname = entry.file_name();
+        let pid_str = fname.to_string_lossy();
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(exe_target) = fs::read_link(proc_dir.join("exe")) else {
+            continue;
+        };
+        let exe_str = exe_target.to_string_lossy();
+        if !exe_str.contains("/tmp/.mount_") && !exe_str.to_ascii_lowercase().contains("appimage") {
+            continue;
+        }
+        let Ok(raw_env) = fs::read(proc_dir.join("environ")) else {
+            continue;
+        };
+        let Some(raw_path) = raw_env.split(|&b| b == 0).find_map(|slice| {
+            let entry_str = std::str::from_utf8(slice).ok()?;
+            entry_str.strip_prefix("APPIMAGE=")
+        }) else {
             continue;
         };
         let trimmed = raw_path.trim();
@@ -794,6 +898,231 @@ pub fn scan_running_appimages() -> Vec<ManagedApp> {
     }
 
     apps
+}
+
+/// Strips Freedesktop Exec field codes (`%u`, `%U`, `%f`, `%F`, `%i`, `%c`, `%k`, etc.) cleanly.
+pub fn strip_desktop_field_codes(exec: &str) -> String {
+    let tokens = shlex::split(exec.trim()).unwrap_or_else(|| {
+        exec.split_whitespace()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    });
+    let filtered: Vec<String> = tokens
+        .into_iter()
+        .filter(|tok| {
+            !matches!(
+                tok.as_str(),
+                "%u" | "%U"
+                    | "%f"
+                    | "%F"
+                    | "%i"
+                    | "%c"
+                    | "%k"
+                    | "%d"
+                    | "%D"
+                    | "%n"
+                    | "%N"
+                    | "%v"
+                    | "%m"
+            )
+        })
+        .collect();
+    shlex::try_join(filtered.iter().map(String::as_str)).unwrap_or_else(|_| filtered.join(" "))
+}
+
+/// Lazily scans OS system desktop applications for interactive sequence pickers (never runs during background polls).
+pub fn scan_system_desktop_apps() -> Vec<SystemDesktopApp> {
+    let mut results = Vec::new();
+    let mut seen_names = HashSet::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/usr/share/applications"),
+            PathBuf::from("/usr/local/share/applications"),
+            PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+        ];
+        if let Some(base) = BaseDirs::new() {
+            dirs.push(base.data_local_dir().join("applications"));
+        } else if let Some(user) = UserDirs::new() {
+            dirs.push(user.home_dir().join(".local/share/applications"));
+        }
+
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(dir)
+                .max_depth(2)
+                .follow_links(true)
+                .into_iter()
+                .flatten()
+            {
+                let path = entry.path();
+                if !path.is_file()
+                    || !path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
+                {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(path) else {
+                    continue;
+                };
+                if let Some(app) = parse_system_desktop_entry(path, &content) {
+                    let key = app.name.to_ascii_lowercase();
+                    if seen_names.insert(key) {
+                        results.push(app);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut app_dirs = vec![PathBuf::from("/Applications")];
+        if let Some(user) = UserDirs::new() {
+            app_dirs.push(user.home_dir().join("Applications"));
+        }
+        for dir in app_dirs {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir()
+                    || !p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let name = stem.to_string();
+                let key = name.to_ascii_lowercase();
+                if seen_names.insert(key) {
+                    results.push(SystemDesktopApp {
+                        name,
+                        exec: p.to_string_lossy().into_owned(),
+                        desktop_file: Some(p),
+                        comment: "macOS .app".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut start_dirs = Vec::new();
+        if let Some(pd) = env::var_os("ProgramData") {
+            start_dirs.push(PathBuf::from(pd).join("Microsoft/Windows/Start Menu/Programs"));
+        }
+        if let Some(base) = BaseDirs::new() {
+            start_dirs.push(
+                base.data_dir()
+                    .join("Microsoft/Windows/Start Menu/Programs"),
+            );
+        }
+        for dir in start_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(dir).max_depth(3).into_iter().flatten() {
+                let p = entry.path();
+                if !p.is_file()
+                    || !p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let name = stem.to_string();
+                let key = name.to_ascii_lowercase();
+                if seen_names.insert(key) {
+                    results.push(SystemDesktopApp {
+                        name,
+                        exec: p.to_string_lossy().into_owned(),
+                        desktop_file: Some(p.to_path_buf()),
+                        comment: "Windows Start Menu Shortcut".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let _ = &mut seen_names;
+    results.sort_by_key(|a| a.name.to_lowercase());
+    results
+}
+
+#[cfg(target_os = "linux")]
+fn parse_system_desktop_entry(path: &Path, content: &str) -> Option<SystemDesktopApp> {
+    let mut in_main = false;
+    let mut is_app = false;
+    let mut skip = false;
+    let mut name: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut comment = String::new();
+
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_main = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.contains('[') {
+            continue;
+        }
+        match key {
+            "Type" => is_app = val.eq_ignore_ascii_case("Application"),
+            "NoDisplay" | "Hidden" => {
+                if val.eq_ignore_ascii_case("true") {
+                    skip = true;
+                }
+            }
+            "Name" if !val.is_empty() => name = Some(val.to_string()),
+            "Exec" if !val.is_empty() => exec = Some(val.to_string()),
+            "Comment" => comment = val.to_string(),
+            _ => {}
+        }
+    }
+
+    if !is_app || skip {
+        return None;
+    }
+    let name = name?;
+    let cleaned_exec = strip_desktop_field_codes(&exec?);
+    if cleaned_exec.is_empty() {
+        return None;
+    }
+
+    Some(SystemDesktopApp {
+        name,
+        exec: cleaned_exec,
+        desktop_file: Some(path.to_path_buf()),
+        comment,
+    })
 }
 
 /// Derives a friendly display title from an AppImage filename.
@@ -864,6 +1193,7 @@ fn is_default_generated_name(app: &ManagedApp) -> bool {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|f| app.name == clean_appimage_display_name(f)),
+        AppKind::CliCommand { .. } => false,
     }
 }
 
@@ -904,6 +1234,22 @@ fn find_matching_app_index(
                         || (cand_canon.is_some() && fs::canonicalize(path).ok() == cand_canon)
                 }
                 _ => false,
+            }) {
+                return Some(idx);
+            }
+        }
+        AppKind::CliCommand {
+            command: cand_cmd,
+            extra_args: cand_args,
+            ..
+        } => {
+            if let Some(idx) = result.iter().position(|existing| {
+                matches!(
+                    &existing.kind,
+                    AppKind::CliCommand { command, extra_args, .. }
+                        if command.trim().eq_ignore_ascii_case(cand_cmd.trim())
+                            && extra_args == cand_args
+                )
             }) {
                 return Some(idx);
             }
@@ -1020,7 +1366,12 @@ fn adopt_desktop_entry_into_app(
                 *working_dir = entry.working_dir.clone();
             }
         }
-        (AppKind::JsRunner { working_dir, .. } | AppKind::AppImage { working_dir, .. }, _) => {
+        (
+            AppKind::JsRunner { working_dir, .. }
+            | AppKind::AppImage { working_dir, .. }
+            | AppKind::CliCommand { working_dir, .. },
+            _,
+        ) => {
             if working_dir.is_none() {
                 *working_dir = entry.working_dir.clone();
             }
@@ -1489,5 +1840,60 @@ mod tests {
         assert!(is_path_inside_any_dir(&dl_file, &dirs));
         assert!(is_path_inside_any_dir(&it_nested_file, &dirs));
         assert!(!is_path_inside_any_dir(&app_file, &dirs));
+    }
+
+    #[test]
+    fn verifies_existing_and_missing_cli_commands() {
+        let dir = TempDir::new().unwrap();
+        #[cfg(windows)]
+        let script_name = "fake-lemond.cmd";
+        #[cfg(not(windows))]
+        let script_name = "fake-lemond";
+
+        let exe_path = dir.path().join(script_name);
+        fs::write(&exe_path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&exe_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&exe_path, perms).unwrap();
+        }
+
+        let path_env = env::join_paths([dir.path()])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let by_name = verify_cli_command("fake-lemond", &path_env);
+        assert!(by_name.available);
+        assert_eq!(by_name.resolved_path.as_deref(), Some(exe_path.as_path()));
+
+        let by_path = verify_cli_command(&exe_path.to_string_lossy(), &path_env);
+        assert!(by_path.available);
+
+        #[cfg(unix)]
+        {
+            let non_exec = dir.path().join("not-exec-tool");
+            fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+            let res = verify_cli_command(&non_exec.to_string_lossy(), &path_env);
+            assert!(!res.available);
+        }
+
+        let missing = verify_cli_command("definitely-missing-cli-binary-xyz", &path_env);
+        assert!(!missing.available);
+        assert!(missing.resolved_path.is_none());
+    }
+
+    #[test]
+    fn strips_desktop_exec_field_codes_cleanly() {
+        assert_eq!(
+            strip_desktop_field_codes("/usr/bin/lemonade-app --gpu %U"),
+            "/usr/bin/lemonade-app --gpu"
+        );
+        assert_eq!(
+            strip_desktop_field_codes("\"/opt/My App/bin\" %f %i"),
+            "'/opt/My App/bin'"
+        );
     }
 }

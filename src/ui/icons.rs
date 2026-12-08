@@ -40,6 +40,7 @@ pub fn accent_color_for_app(kind: &AppKind) -> Color32 {
             crate::models::JsRunnerKind::Bunx => Color32::from_rgb(217, 119, 6),
             crate::models::JsRunnerKind::Pnpx => Color32::from_rgb(124, 58, 237),
         },
+        AppKind::CliCommand { .. } => Color32::from_rgb(13, 148, 136),
     }
 }
 
@@ -92,10 +93,15 @@ fn load_icon_texture(ctx: &Context, path: &Path) -> Option<TextureHandle> {
 
     let bytes = std::fs::read(path).ok()?;
     let color_img = if ext == "svg" {
-        egui_extras::image::load_svg_bytes_with_size(&bytes, Some(SizeHint::Size(128, 128))).ok()?
+        egui_extras::image::load_svg_bytes_with_size(&bytes, Some(SizeHint::Size(96, 96))).ok()?
     } else {
         let dyn_img = image::load_from_memory(&bytes).ok()?;
-        let rgba = dyn_img.to_rgba8();
+        let resized = if dyn_img.width() > 96 || dyn_img.height() > 96 {
+            dyn_img.thumbnail(96, 96)
+        } else {
+            dyn_img
+        };
+        let rgba = resized.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
     };

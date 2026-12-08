@@ -59,6 +59,9 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1040.0, 720.0])
             .with_min_inner_size([720.0, 500.0])
             .with_icon(Arc::new(window_icon_data())),
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
         ..Default::default()
     };
 
@@ -66,8 +69,6 @@ fn main() -> eframe::Result<()> {
         "Simple App Manager",
         native_options,
         Box::new(move |cc| {
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-
             let (tray, tray_rx, tray_fallback_reason) = TrayHandle::spawn(
                 TrayStateSnapshot {
                     language: lang,

@@ -1,6 +1,6 @@
 [package]
 name = "simple-app-manager"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 authors = ["Rubens Rainelli <rubens@rainelli.it>"]
 description = "A simple 100% Rust visual desktop manager to organize, launch, update, and close npx/bunx/pnpx and AppImage apps with one click—no terminal required."
@@ -45,3 +45,8 @@ mslnk = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

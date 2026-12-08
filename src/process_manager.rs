@@ -36,8 +36,7 @@ fn process_refresh_kind() -> ProcessRefreshKind {
         .with_memory()
         .with_cpu()
         .with_exe(UpdateKind::OnlyIfNotSet)
-        .with_cmd(UpdateKind::Always)
-        .with_environ(UpdateKind::OnlyIfNotSet)
+        .with_cmd(UpdateKind::OnlyIfNotSet)
 }
 
 /// Tracks launched processes, scans system process trees, detects local TCP ports, and handles Stop/Kill.
@@ -49,10 +48,8 @@ pub struct ProcessManager {
 
 impl ProcessManager {
     pub fn new(pid_dir: PathBuf) -> Self {
-        let mut system = System::new();
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh_kind());
         Self {
-            system,
+            system: System::new(),
             tracked_pids: HashMap::new(),
             pid_dir,
         }
@@ -62,13 +59,19 @@ impl ProcessManager {
         &self.pid_dir
     }
 
-    /// Spawns an application directly without a terminal window and tracks its root PID.
+    /// Releases cached OS process tables when hidden/idle to reclaim RAM.
+    pub fn clear_cached_system(&mut self) {
+        self.system = System::new();
+    }
+
+    /// Spawns an application directly (or inside a terminal emulator when configured) and tracks its root PID.
     pub fn launch_app(
         &mut self,
         app: &ManagedApp,
         enriched_path: &str,
         runners: &[RunnerStatus],
     ) -> Result<u32, String> {
+        let mut is_terminal_app = false;
         let mut cmd = match &app.kind {
             AppKind::AppImage {
                 path,
@@ -115,6 +118,41 @@ impl ProcessManager {
                 }
                 c
             }
+            AppKind::CliCommand {
+                command,
+                extra_args,
+                working_dir,
+                run_in_terminal,
+            } => {
+                let check = crate::scanner::verify_cli_command(command, enriched_path);
+                if !check.available {
+                    return Err(format!(
+                        "Command '{}' not found ({})",
+                        command, check.detail
+                    ));
+                }
+                let resolved = check
+                    .resolved_path
+                    .unwrap_or_else(|| PathBuf::from(command.trim()));
+                is_terminal_app = *run_in_terminal;
+                if *run_in_terminal {
+                    build_terminal_command(
+                        &resolved,
+                        extra_args,
+                        working_dir.as_deref(),
+                        enriched_path,
+                    )?
+                } else {
+                    let mut c = Command::new(&resolved);
+                    c.args(extra_args);
+                    if let Some(wd) = working_dir {
+                        if wd.is_dir() {
+                            c.current_dir(wd);
+                        }
+                    }
+                    c
+                }
+            }
         };
 
         cmd.env("PATH", enriched_path)
@@ -130,8 +168,15 @@ impl ProcessManager {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            cmd.creation_flags(if is_terminal_app {
+                CREATE_NEW_CONSOLE
+            } else {
+                CREATE_NO_WINDOW
+            });
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = is_terminal_app;
 
         let child = cmd
             .spawn()
@@ -151,6 +196,11 @@ impl ProcessManager {
         &mut self,
         apps: &[ManagedApp],
     ) -> HashMap<String, RunningAppState> {
+        if apps.is_empty() {
+            self.tracked_pids.clear();
+            self.clear_cached_system();
+            return HashMap::new();
+        }
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
@@ -322,6 +372,151 @@ fn build_runner_command(_runner: JsRunnerKind, runner_exe: &Path) -> Command {
     Command::new(runner_exe)
 }
 
+fn build_terminal_command(
+    exe: &Path,
+    extra_args: &[String],
+    working_dir: Option<&Path>,
+    enriched_path: &str,
+) -> Result<Command, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let terminals = [
+            "x-terminal-emulator",
+            "kitty",
+            "alacritty",
+            "foot",
+            "wezterm",
+            "ghostty",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "xterm",
+        ];
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        for term in terminals {
+            if let Ok(term_path) = which::which_in(term, Some(enriched_path), &cwd) {
+                let mut c = Command::new(term_path);
+                match term {
+                    "wezterm" => {
+                        c.arg("start");
+                        if let Some(wd) = working_dir {
+                            if wd.is_dir() {
+                                c.arg("--cwd").arg(wd);
+                            }
+                        }
+                        c.arg("--").arg(exe).args(extra_args);
+                    }
+                    "gnome-terminal" => {
+                        if let Some(wd) = working_dir {
+                            if wd.is_dir() {
+                                c.current_dir(wd);
+                            }
+                        }
+                        c.arg("--").arg(exe).args(extra_args);
+                    }
+                    _ => {
+                        if let Some(wd) = working_dir {
+                            if wd.is_dir() {
+                                c.current_dir(wd);
+                            }
+                        }
+                        c.arg("-e").arg(exe).args(extra_args);
+                    }
+                }
+                return Ok(c);
+            }
+        }
+        Err("No terminal emulator found in PATH (tried kitty, alacritty, foot, wezterm, ghostty, gnome-terminal, konsole, xfce4-terminal, xterm)".to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::launcher::posix_shell_quote;
+        let mut shell_parts = Vec::new();
+        if let Some(wd) = working_dir {
+            if wd.is_dir() {
+                shell_parts.push(format!(
+                    "cd {} || exit 1",
+                    posix_shell_quote(&wd.to_string_lossy())
+                ));
+            }
+        }
+        shell_parts.push(format!("export PATH={}", posix_shell_quote(enriched_path)));
+        let mut exec_parts = vec![posix_shell_quote(&exe.to_string_lossy())];
+        for arg in extra_args {
+            exec_parts.push(posix_shell_quote(arg));
+        }
+        shell_parts.push(exec_parts.join(" "));
+        let full_cmd = shell_parts.join("; ");
+        let escaped = full_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut c = Command::new("/usr/bin/osascript");
+        c.args([
+            "-e",
+            "tell application \"Terminal\"",
+            "-e",
+            "activate",
+            "-e",
+            &format!("do script \"{escaped}\""),
+            "-e",
+            "end tell",
+        ]);
+        Ok(c)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = enriched_path;
+        let mut c = Command::new("cmd.exe");
+        if let Some(wd) = working_dir {
+            if wd.is_dir() {
+                c.current_dir(wd);
+            }
+        }
+        c.arg("/K").arg(exe).args(extra_args);
+        Ok(c)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = enriched_path;
+        let mut c = Command::new(exe);
+        c.args(extra_args);
+        if let Some(wd) = working_dir {
+            if wd.is_dir() {
+                c.current_dir(wd);
+            }
+        }
+        Ok(c)
+    }
+}
+
+/// Returns `true` only when visible telemetry or process identity/ports changed meaningfully,
+/// eliminating redundant background repaints while idle or hidden in tray.
+pub fn snapshots_meaningfully_differ(
+    prev: &HashMap<String, RunningAppState>,
+    next: &HashMap<String, RunningAppState>,
+    window_visible: bool,
+) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    for (id, st_next) in next {
+        let Some(st_prev) = prev.get(id) else {
+            return true;
+        };
+        if st_prev.root_pid != st_next.root_pid
+            || st_prev.listening_ports != st_next.listening_ports
+            || st_prev.primary_url != st_next.primary_url
+        {
+            return true;
+        }
+        if window_visible
+            && (st_prev.memory_bytes.abs_diff(st_next.memory_bytes) >= 2 * 1024 * 1024
+                || (st_prev.cpu_percent - st_next.cpu_percent).abs() >= 1.0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Opens a URL in the user's default web browser.
 pub fn open_url_in_browser(url: &str) -> Result<(), String> {
     open::that_detached(url).map_err(|e| format!("Failed opening browser for {url}: {e}"))
@@ -424,7 +619,11 @@ pub fn process_matches_app(
     cmd_args: &[String],
     environ: &[String],
 ) -> bool {
-    if matches!(app.kind, AppKind::JsRunner { .. }) && pid == self_pid {
+    if matches!(
+        app.kind,
+        AppKind::JsRunner { .. } | AppKind::CliCommand { .. }
+    ) && pid == self_pid
+    {
         return false;
     }
 
@@ -527,7 +726,82 @@ pub fn process_matches_app(
 
             (has_pkg && has_runtime) || has_npm_pkg_env || has_bin
         }
+        AppKind::CliCommand {
+            command,
+            extra_args,
+            ..
+        } => {
+            let trimmed = command.trim();
+            let cmd_base = Path::new(trimmed)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(trimmed);
+            if cmd_base.is_empty() {
+                return false;
+            }
+            let exe_base = Path::new(exe_str)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(proc_name);
+            let matches_bin = (!exe_base.is_empty() && cmd_arg_matches_binary(exe_base, cmd_base))
+                || cmd_arg_matches_binary(proc_name, cmd_base)
+                || cmd_args
+                    .first()
+                    .is_some_and(|first| cmd_arg_matches_binary(first, cmd_base));
+            if !matches_bin {
+                return false;
+            }
+
+            let base_lower = cmd_base
+                .strip_suffix(".exe")
+                .or_else(|| cmd_base.strip_suffix(".EXE"))
+                .unwrap_or(cmd_base)
+                .to_ascii_lowercase();
+            let is_generic = matches!(
+                base_lower.as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "fish"
+                    | "dash"
+                    | "python"
+                    | "python3"
+                    | "ruby"
+                    | "perl"
+                    | "java"
+                    | "cmd"
+                    | "powershell"
+                    | "pwsh"
+                    | "env"
+            );
+            if is_generic {
+                if extra_args.is_empty() {
+                    return false;
+                }
+                return extra_args.iter().all(|arg| cmd_joined.contains(arg));
+            }
+
+            true
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_env_entries_for_keys(pid: u32, keys: &[&str]) -> Vec<String> {
+    let Ok(bytes) = fs::read(format!("/proc/{pid}/environ")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in bytes.split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if let Some((k, _)) = s.split_once('=') {
+            if keys.contains(&k) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn find_heuristic_root_pid(
@@ -538,13 +812,9 @@ fn find_heuristic_root_pid(
     let mut candidates: Vec<(u32, Option<u32>, u64)> = Vec::new();
 
     for (pid, proc_info) in procs {
+        let pid_u32 = pid.as_u32();
         let cmd_args: Vec<String> = proc_info
             .cmd()
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
-        let environ: Vec<String> = proc_info
-            .environ()
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
@@ -554,17 +824,49 @@ fn find_heuristic_root_pid(
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
+        #[cfg(target_os = "linux")]
+        let environ: Vec<String> = match &app.kind {
+            AppKind::AppImage { .. } => {
+                if exe_str.is_empty()
+                    || exe_str.contains("/tmp/.mount_")
+                    || exe_str.to_ascii_lowercase().contains("appimage")
+                {
+                    read_proc_env_entries_for_keys(pid_u32, &["APPIMAGE"])
+                } else {
+                    Vec::new()
+                }
+            }
+            AppKind::JsRunner { .. } => {
+                let exe_base = Path::new(&exe_str)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&proc_name);
+                let runtimes = [
+                    "node", "nodejs", "npm", "npx", "bun", "bunx", "pnpm", "pnpx", "deno",
+                ];
+                let looks_js = runtimes.iter().any(|rt| {
+                    cmd_arg_matches_binary(exe_base, rt)
+                        || cmd_arg_matches_binary(&proc_name, rt)
+                        || cmd_args
+                            .first()
+                            .is_some_and(|a| cmd_arg_matches_binary(a, rt))
+                });
+                if looks_js {
+                    read_proc_env_entries_for_keys(pid_u32, &["npm_package_name"])
+                } else {
+                    Vec::new()
+                }
+            }
+            AppKind::CliCommand { .. } => Vec::new(),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let environ: Vec<String> = Vec::new();
+
         if process_matches_app(
-            app,
-            pid.as_u32(),
-            self_pid,
-            &proc_name,
-            &exe_str,
-            &cmd_args,
-            &environ,
+            app, pid_u32, self_pid, &proc_name, &exe_str, &cmd_args, &environ,
         ) {
             candidates.push((
-                pid.as_u32(),
+                pid_u32,
                 proc_info.parent().map(|p| p.as_u32()),
                 proc_info.start_time(),
             ));
@@ -897,5 +1199,123 @@ mod tests {
             &["npm exec @deepseek-ai/dsh web".to_string()],
             &[],
         ));
+    }
+
+    #[test]
+    fn matches_cli_daemon_and_guards_generic_interpreters() {
+        let lemond = ManagedApp {
+            id: "cli:lemond".to_string(),
+            name: "Lemonade Daemon".to_string(),
+            description: String::new(),
+            kind: AppKind::CliCommand {
+                command: "lemond".to_string(),
+                extra_args: vec!["serve".to_string()],
+                working_dir: None,
+                run_in_terminal: false,
+            },
+            launcher: None,
+            icon_path: None,
+            update: crate::models::UpdateConfig::default(),
+            discovered_source: crate::models::DiscoverySource::Manual,
+            favorite: false,
+            custom_port: Some(8000),
+            notes: String::new(),
+        };
+
+        assert!(process_matches_app(
+            &lemond,
+            4001,
+            9999,
+            "lemond",
+            "/usr/local/bin/lemond",
+            &["/usr/local/bin/lemond".to_string(), "serve".to_string()],
+            &[],
+        ));
+        assert!(!process_matches_app(
+            &lemond,
+            9999,
+            9999,
+            "lemond",
+            "/usr/local/bin/lemond",
+            &["lemond".to_string()],
+            &[],
+        ));
+
+        let python_tool = ManagedApp {
+            id: "cli:python-lemonade".to_string(),
+            name: "Python Backend".to_string(),
+            description: String::new(),
+            kind: AppKind::CliCommand {
+                command: "python3".to_string(),
+                extra_args: vec!["-m".to_string(), "lemonade".to_string()],
+                working_dir: None,
+                run_in_terminal: false,
+            },
+            launcher: None,
+            icon_path: None,
+            update: crate::models::UpdateConfig::default(),
+            discovered_source: crate::models::DiscoverySource::Manual,
+            favorite: false,
+            custom_port: None,
+            notes: String::new(),
+        };
+
+        assert!(process_matches_app(
+            &python_tool,
+            4002,
+            9999,
+            "python3",
+            "/usr/bin/python3",
+            &[
+                "python3".to_string(),
+                "-m".to_string(),
+                "lemonade".to_string()
+            ],
+            &[],
+        ));
+        // Unrelated python3 process must NOT match generic interpreter entry
+        assert!(!process_matches_app(
+            &python_tool,
+            4003,
+            9999,
+            "python3",
+            "/usr/bin/python3",
+            &["python3".to_string(), "other_script.py".to_string()],
+            &[],
+        ));
+    }
+
+    #[test]
+    fn snapshot_diff_suppresses_idle_repaints() {
+        let empty: HashMap<String, RunningAppState> = HashMap::new();
+        assert!(!snapshots_meaningfully_differ(&empty, &empty, true));
+        assert!(!snapshots_meaningfully_differ(&empty, &empty, false));
+
+        let mut prev = HashMap::new();
+        prev.insert(
+            "cli:lemond".to_string(),
+            RunningAppState {
+                app_id: "cli:lemond".to_string(),
+                root_pid: 100,
+                pids: vec![100],
+                listening_ports: vec![8000],
+                primary_url: Some("http://localhost:8000".to_string()),
+                memory_bytes: 50 * 1024 * 1024,
+                cpu_percent: 0.2,
+                started_by_manager: true,
+            },
+        );
+        let mut next_minor = prev.clone();
+        next_minor.get_mut("cli:lemond").unwrap().memory_bytes += 200 * 1024;
+        assert!(!snapshots_meaningfully_differ(&prev, &next_minor, true));
+        assert!(!snapshots_meaningfully_differ(&prev, &next_minor, false));
+
+        let mut next_port = prev.clone();
+        next_port
+            .get_mut("cli:lemond")
+            .unwrap()
+            .listening_ports
+            .push(8080);
+        assert!(snapshots_meaningfully_differ(&prev, &next_port, false));
     }
 }

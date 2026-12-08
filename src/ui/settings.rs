@@ -44,7 +44,6 @@ pub enum SettingsAction {
     ChangedAndRescan,
     ChangedOnly,
     RefreshRunners,
-    CheckSelfUpdates,
     ApplySelfUpdate,
     RestartAfterSelfUpdate,
     OpenReleasesUrl(String),
@@ -149,6 +148,11 @@ pub fn show_settings_view(
                 {
                     action = SettingsAction::ChangedOnly;
                 }
+                ui.label(
+                    RichText::new(t(lang, TextKey::SelfUpdateStartupOnlyNote))
+                        .small()
+                        .weak(),
+                );
 
                 ui.add_space(6.0);
                 if let Some(ready_ver) = self_update.ready_version {
@@ -156,6 +160,12 @@ pub fn show_settings_view(
                         RichText::new(self_update_ready_text(lang, ready_ver))
                             .color(Color32::from_rgb(16, 185, 129))
                             .strong(),
+                    );
+                } else if self_update.checking {
+                    ui.label(
+                        RichText::new(t(lang, TextKey::BtnCheckingUpdates))
+                            .small()
+                            .weak(),
                     );
                 } else if let Some(info) = self_update.info {
                     if info.is_update_available {
@@ -202,21 +212,6 @@ pub fn show_settings_view(
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let check_label = if self_update.checking {
-                        t(lang, TextKey::BtnCheckingUpdates)
-                    } else {
-                        t(lang, TextKey::BtnCheckSelfUpdates)
-                    };
-                    if ui
-                        .add_enabled(
-                            !self_update.checking && !self_update.downloading,
-                            egui::Button::new(check_label),
-                        )
-                        .clicked()
-                    {
-                        action = SettingsAction::CheckSelfUpdates;
-                    }
-
                     if self_update.ready_version.is_some() {
                         if ui
                             .button(RichText::new(t(lang, TextKey::BtnRestartNow)).strong())

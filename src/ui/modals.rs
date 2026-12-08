@@ -241,7 +241,18 @@ impl LauncherEditorState {
             .map(|l| l.categories.join(", "))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Utility".to_string());
-        let terminal = app.launcher.as_ref().is_some_and(|l| l.terminal);
+        let terminal = app.launcher.as_ref().map_or_else(
+            || {
+                matches!(
+                    app.kind,
+                    AppKind::CliCommand {
+                        run_in_terminal: true,
+                        ..
+                    }
+                )
+            },
+            |l| l.terminal,
+        );
         let extra_args_str = shlex::try_join(app.kind.extra_args().iter().map(String::as_str))
             .unwrap_or_else(|_| app.kind.extra_args().join(" "));
         let working_dir_str = app
@@ -263,7 +274,7 @@ impl LauncherEditorState {
                 VersionSpec::Latest => (true, 1, String::new()),
                 VersionSpec::Pinned(v) => (true, 2, v.clone()),
             },
-            AppKind::AppImage { .. } => (false, 0, String::new()),
+            AppKind::AppImage { .. } | AppKind::CliCommand { .. } => (false, 0, String::new()),
         };
 
         let preview_wrapper = app

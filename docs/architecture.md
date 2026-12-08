@@ -16,11 +16,13 @@ flowchart TD
     App --> Scanner["src/scanner.rs"]
     App --> Launcher["src/launcher.rs"]
     App --> ProcMgr["src/process_manager.rs"]
+    App --> Seq["src/sequence.rs"]
     App --> Updater["src/updater.rs"]
-    App --> SubUI["src/ui/{icons,modals,settings}.rs"]
+    App --> SubUI["src/ui/{icons,modals,settings,terminal_tab}.rs"]
     Scanner --> Models["src/models.rs"]
     Launcher --> Models
     ProcMgr --> Models
+    Seq --> Models
     Updater --> Models
     Storage --> Models
 ```
@@ -31,25 +33,27 @@ flowchart TD
 
 | Module | Responsibility | Key Crates |
 | --- | --- | --- |
-| `src/models.rs` | Core structs (`ManagedApp`, `AppKind`, `AppConfig`, `RunningAppState`, `LauncherInfo`) & `slugify()` | `serde` |
+| `src/models.rs` | Core structs (`ManagedApp`, `AppKind` incl. `CliCommand`, `AppSequence`, `SequenceStep`, `AppConfig`, `RunningAppState`, `LauncherInfo`) & `slugify()` | `serde` |
 | `src/license.rs` | Embeds verbatim `LICENSE` / `LICENSE.it` and enforces PEFL v1.0 Clause 3 (7-day max local cache) | `std::time` |
 | `src/i18n.rs` | System locale detection + exhaustive compile-time `TextKey` dictionary for EN & IT | `sys-locale` |
-| `src/storage.rs` | Atomic persistence of `config.toml`, `apps.json`, and runtime `.pid` files | `directories`, `toml`, `serde_json` |
-| `src/scanner.rs` | Discovers JS runners/version managers, `_npx` cache, global packages, and AppImage folders | `walkdir`, `which`, `serde_json` |
-| `src/launcher.rs` | Generates Linux wrappers + `.desktop` + icons and Windows `.cmd`/`.vbs` + `.lnk` shortcuts | `mslnk` (Windows), `std::process` |
-| `src/process_manager.rs` | Spawns apps silently, tracks process trees, detects TCP listening ports, executes Stop/Kill | `sysinfo`, `open`, `listeners` (Windows) |
-| `src/updater.rs` | Optional AppImage downloads (direct URL or GitHub Releases API) and manual JS cache refresh | `ureq` |
-| `src/tray.rs` | Localized System Tray menu (`ksni` StatusNotifierItem on Linux, `tray-icon` on Windows) + fallback | `ksni`, `tray-icon` |
-| `src/ui/*` | Native immediate-mode desktop GUI with foreground EULA screen, cards, modals, and settings | `eframe`, `egui`, `rfd`, `image` |
+| `src/storage.rs` | Atomic persistence of `config.toml`, `apps.json`, `sequences.json`, and runtime `.pid` files | `directories`, `toml`, `serde_json` |
+| `src/scanner.rs` | Discovers JS runners, CLI tools (`verify_cli_command`), AppImage folders, `/proc` running AppImages, and lazy system desktop apps | `walkdir`, `which`, `serde_json` |
+| `src/launcher.rs` | Generates Linux wrappers + `.desktop` + icons, Windows `.cmd`/`.vbs` + `.lnk` shortcuts, and macOS `.app` bundles | `mslnk` (Windows), `std::process` |
+| `src/process_manager.rs` | Spawns GUI/CLI/terminal apps, tracks process trees lazily without `environ` caching, detects TCP ports, executes Stop/Kill | `sysinfo`, `open`, `listeners` |
+| `src/sequence.rs` | Runs multi-step sequential app workflows with TCP port readiness checks, delays, and dedicated OS sequence launchers | `std::net::TcpStream` |
+| `src/updater.rs` | Optional managed AppImage updates, startup-only AppImage self-update & restart, and manual JS cache refresh | `ureq` |
+| `src/tray.rs` | Localized System Tray menu (`ksni` StatusNotifierItem on Linux, `tray-icon` on Windows/macOS) + fallback | `ksni`, `tray-icon` |
+| `src/ui/*` | Native `eframe`/`egui` GUI (`0` depth/stencil/MSAA, 96px icon downscaling, tray texture eviction), CLI & Sequences tab | `eframe`, `egui`, `rfd`, `image` |
 
 ---
 
 ## Concurrency & Threading Model
 
-- **UI Thread (`eframe` event loop):** Renders `egui` frames, processes `TrayEvent`s and `BgMessage`s via non-blocking `mpsc::Receiver::try_recv()`, never blocks on network downloads or filesystem scans.
-- **Background Scanner Thread:** Runs `scanner::scan_all` at startup and whenever **Rescan** or folder settings change; sends `BgMessage::ScanCompleted` and wakes the UI with `ctx.request_repaint()`.
-- **Process Polling Thread:** Periodically snapshots system processes and listening TCP sockets (`poll_interval_ms`, default `2000ms`), emitting `BgMessage::ProcessSnapshot`.
-- **On-Demand Worker Threads:** Handle streaming AppImage downloads (`BgMessage::DownloadProgress` / `AppImageInstallCompleted` / `AppImageUpdateCompleted`) and optional JS runner refresh (`JsRefreshCompleted`).
+- **UI Thread (`eframe` event loop):** Renders `egui` frames only on interaction or state changes (no continuous repaints while idle), processes `TrayEvent`s and `BgMessage`s via non-blocking `mpsc::Receiver::try_recv()`.
+- **Background Scanner Thread:** Runs `scanner::scan_all` at startup and whenever **Rescan** or folder settings change; re-verifies registered CLI commands without `sysinfo` allocations.
+- **Adaptive Low-CPU Process Polling Thread:** Reads in-memory app list, uses lightweight `sysinfo::ProcessRefreshKind` (without `environ`), suppresses redundant repaints via `snapshots_meaningfully_differ()`, releases `sysinfo` state when hidden & idle, and scales intervals adaptively (`1.5s` burst after launch → `4s` visible active → `8s` visible idle → `10s–20s` hidden in tray).
+- **Startup-Only Self-Update Check:** Fires a single background check at startup when enabled (`check_self_updates_on_startup`); zero background timer polling.
+- **Lazy Desktop App Picker & Sequence Runner:** System desktop entries scan on-demand only when selected in the Picker; sequences execute step-by-step on a worker thread streaming progress to the UI.
 
 ---
 

@@ -152,6 +152,15 @@ pub enum AppKind {
         #[serde(default)]
         working_dir: Option<PathBuf>,
     },
+    CliCommand {
+        command: String,
+        #[serde(default)]
+        extra_args: Vec<String>,
+        #[serde(default)]
+        working_dir: Option<PathBuf>,
+        #[serde(default)]
+        run_in_terminal: bool,
+    },
 }
 
 impl AppKind {
@@ -159,26 +168,31 @@ impl AppKind {
         matches!(self, AppKind::AppImage { .. })
     }
 
+    pub fn is_cli_command(&self) -> bool {
+        matches!(self, AppKind::CliCommand { .. })
+    }
+
     pub fn runner_badge(&self) -> &'static str {
         match self {
             AppKind::JsRunner { runner, .. } => runner.executable_name(),
             AppKind::AppImage { .. } => "AppImage",
+            AppKind::CliCommand { .. } => "CLI",
         }
     }
 
     pub fn extra_args(&self) -> &[String] {
         match self {
-            AppKind::JsRunner { extra_args, .. } | AppKind::AppImage { extra_args, .. } => {
-                extra_args
-            }
+            AppKind::JsRunner { extra_args, .. }
+            | AppKind::AppImage { extra_args, .. }
+            | AppKind::CliCommand { extra_args, .. } => extra_args,
         }
     }
 
     pub fn working_dir(&self) -> Option<&PathBuf> {
         match self {
-            AppKind::JsRunner { working_dir, .. } | AppKind::AppImage { working_dir, .. } => {
-                working_dir.as_ref()
-            }
+            AppKind::JsRunner { working_dir, .. }
+            | AppKind::AppImage { working_dir, .. }
+            | AppKind::CliCommand { working_dir, .. } => working_dir.as_ref(),
         }
     }
 }
@@ -264,6 +278,7 @@ impl ManagedApp {
                 .as_ref()
                 .is_some_and(|u| !u.trim().is_empty()),
             AppKind::JsRunner { .. } => true,
+            AppKind::CliCommand { .. } => false,
         }
     }
 }
@@ -279,6 +294,114 @@ pub struct RunningAppState {
     pub memory_bytes: u64,
     pub cpu_percent: f32,
     pub started_by_manager: bool,
+}
+
+/// Result of verifying whether a CLI command/binary exists and is executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliCheckStatus {
+    pub available: bool,
+    pub resolved_path: Option<PathBuf>,
+    pub detail: String,
+}
+
+/// System-installed desktop application entry discovered lazily for sequence pickers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemDesktopApp {
+    pub name: String,
+    pub exec: String,
+    pub desktop_file: Option<PathBuf>,
+    pub comment: String,
+}
+
+fn default_step_delay_secs() -> u64 {
+    2
+}
+
+fn default_port_timeout_secs() -> u64 {
+    20
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Target executed by a single step in a sequential app launcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SequenceStepTarget {
+    ManagedApp {
+        app_id: String,
+        #[serde(default)]
+        label: String,
+    },
+    DesktopApp {
+        name: String,
+        exec: String,
+        #[serde(default)]
+        desktop_file: Option<PathBuf>,
+    },
+    OpenUrl {
+        url: String,
+    },
+}
+
+/// Single ordered step inside an `AppSequence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceStep {
+    pub target: SequenceStepTarget,
+    #[serde(default = "default_step_delay_secs")]
+    pub wait_after_secs: u64,
+    #[serde(default)]
+    pub wait_for_port: Option<u16>,
+    #[serde(default = "default_port_timeout_secs")]
+    pub port_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub skip_if_running: bool,
+}
+
+impl SequenceStep {
+    pub fn display_label(&self) -> String {
+        match &self.target {
+            SequenceStepTarget::ManagedApp { label, app_id } => {
+                if !label.trim().is_empty() {
+                    label.trim().to_string()
+                } else {
+                    app_id.clone()
+                }
+            }
+            SequenceStepTarget::DesktopApp { name, .. } => name.clone(),
+            SequenceStepTarget::OpenUrl { url } => url.clone(),
+        }
+    }
+}
+
+/// Named sequential multi-app launch workflow stored in `sequences.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSequence {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub steps: Vec<SequenceStep>,
+    #[serde(default)]
+    pub launcher: Option<LauncherInfo>,
+    #[serde(default)]
+    pub icon_path: Option<PathBuf>,
+}
+
+impl AppSequence {
+    pub fn slug(&self) -> String {
+        if let Some(launcher) = &self.launcher {
+            if !launcher.slug.is_empty() {
+                return launcher.slug.clone();
+            }
+        }
+        slugify(&self.name)
+    }
+
+    pub fn has_active_launcher(&self) -> bool {
+        self.launcher.as_ref().is_some_and(|l| l.exists)
+    }
 }
 
 /// Filter tabs in the main application list.
@@ -322,7 +445,7 @@ impl Default for AppConfig {
             appimage_folders: Vec::new(),
             close_to_tray: true,
             auto_open_browser_on_launch: true,
-            poll_interval_ms: 2000,
+            poll_interval_ms: 4000,
             preferred_runner: JsRunnerKind::Npx,
             theme_dark: true,
             check_self_updates_on_startup: true,

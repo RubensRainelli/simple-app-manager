@@ -239,6 +239,18 @@ pub fn render_linux_wrapper(
             parts.push("\"$@\"".to_string());
             parts.join(" ")
         }
+        AppKind::CliCommand {
+            command,
+            extra_args,
+            ..
+        } => {
+            let mut parts = vec![posix_shell_quote(command.trim())];
+            for a in extra_args {
+                parts.push(posix_shell_quote(a));
+            }
+            parts.push("\"$@\"".to_string());
+            parts.join(" ")
+        }
     };
 
     lines.push(format!("exec {exec_cmd}"));
@@ -343,13 +355,24 @@ pub fn render_windows_cmd(app: &ManagedApp, enriched_path: &str) -> String {
             }
             parts.join(" ")
         }
+        AppKind::CliCommand {
+            command,
+            extra_args,
+            ..
+        } => {
+            let mut parts = vec![win_quote(command.trim())];
+            for a in extra_args {
+                parts.push(win_quote(a));
+            }
+            parts.join(" ")
+        }
     };
 
     lines.push(cmd);
     lines.join("\r\n") + "\r\n"
 }
 
-fn win_quote(arg: &str) -> String {
+pub(crate) fn win_quote(arg: &str) -> String {
     if arg.contains(' ') || arg.contains('"') || arg.contains('&') {
         format!("\"{}\"", arg.replace('"', "\\\""))
     } else {
@@ -469,6 +492,17 @@ pub fn render_macos_launcher_script(
             }
             parts.join(" ")
         }
+        AppKind::CliCommand {
+            command,
+            extra_args,
+            ..
+        } => {
+            let mut parts = vec![posix_shell_quote(command.trim())];
+            for a in extra_args {
+                parts.push(posix_shell_quote(a));
+            }
+            parts.join(" ")
+        }
     };
     cmd_parts.push(run_cmd);
     let full_shell_cmd = cmd_parts.join("; ");
@@ -554,11 +588,13 @@ pub fn create_windows_shortcut_file(
         .map_err(|e| format!("Failed writing .lnk {}: {e}", dest_lnk.display()))
 }
 
-/// Prepares an icon inside `icons_dir` (copies custom icon, extracts `.DirIcon` from AppImage, or writes SVG).
-pub fn prepare_launcher_icon(
-    app: &ManagedApp,
+/// Prepares an icon inside `icons_dir` for a named entity (custom icon copy, existing path reuse, or SVG monogram).
+pub fn prepare_named_fallback_icon(
+    name: &str,
+    is_appimage: bool,
     slug: &str,
     icons_dir: &Path,
+    existing_icon: Option<&Path>,
     custom_icon: Option<&Path>,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(icons_dir)
@@ -584,11 +620,39 @@ pub fn prepare_launcher_icon(
         }
     }
 
-    if let Some(existing_icon) = &app.icon_path {
-        if existing_icon.is_file() {
-            return Ok(existing_icon.clone());
+    if let Some(existing) = existing_icon {
+        if existing.is_file() {
+            return Ok(existing.to_path_buf());
         }
     }
+
+    let svg = generate_fallback_svg_icon(name, is_appimage);
+    let svg_path = icons_dir.join(format!("sam-{slug}.svg"));
+    atomic_write(&svg_path, svg.as_bytes())?;
+    Ok(svg_path)
+}
+
+/// Prepares an icon inside `icons_dir` (copies custom icon, extracts `.DirIcon` from AppImage, or writes SVG).
+pub fn prepare_launcher_icon(
+    app: &ManagedApp,
+    slug: &str,
+    icons_dir: &Path,
+    custom_icon: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if custom_icon.is_some_and(Path::is_file) || app.icon_path.as_deref().is_some_and(Path::is_file)
+    {
+        return prepare_named_fallback_icon(
+            &app.name,
+            app.kind.is_appimage(),
+            slug,
+            icons_dir,
+            app.icon_path.as_deref(),
+            custom_icon,
+        );
+    }
+
+    fs::create_dir_all(icons_dir)
+        .map_err(|e| format!("Failed creating icons dir {}: {e}", icons_dir.display()))?;
 
     if let AppKind::AppImage { path, .. } = &app.kind {
         if let Some(extracted) = try_extract_appimage_icon(path, slug, icons_dir) {
@@ -596,10 +660,14 @@ pub fn prepare_launcher_icon(
         }
     }
 
-    let svg = generate_fallback_svg_icon(&app.name, app.kind.is_appimage());
-    let svg_path = icons_dir.join(format!("sam-{slug}.svg"));
-    atomic_write(&svg_path, svg.as_bytes())?;
-    Ok(svg_path)
+    prepare_named_fallback_icon(
+        &app.name,
+        app.kind.is_appimage(),
+        slug,
+        icons_dir,
+        None,
+        None,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -846,7 +914,11 @@ pub fn create_or_update_launcher(
 }
 
 #[cfg(target_os = "macos")]
-fn prepare_macos_bundle_icon(icon_path: &Path, slug: &str, resources_dir: &Path) -> bool {
+pub(crate) fn prepare_macos_bundle_icon(
+    icon_path: &Path,
+    slug: &str,
+    resources_dir: &Path,
+) -> bool {
     let dest_icns = resources_dir.join("AppIcon.icns");
     if icon_path
         .extension()
@@ -982,7 +1054,7 @@ pub fn move_appimage_to_dir(src: &Path, target_dir: &Path) -> Result<PathBuf, St
 }
 
 #[cfg(target_os = "linux")]
-fn refresh_linux_desktop_database(apps_dir: &Path) {
+pub(crate) fn refresh_linux_desktop_database(apps_dir: &Path) {
     let _ = Command::new("update-desktop-database")
         .arg(apps_dir)
         .stdin(Stdio::null())
@@ -1920,6 +1992,24 @@ pub fn match_existing_desktop_entry<'a>(
                 _ => false,
             }) {
                 return Some(found);
+            }
+        }
+        AppKind::CliCommand { command, .. } => {
+            let cmd_base = Path::new(command.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(command.trim());
+            let name_trimmed = app.name.trim();
+            if !cmd_base.is_empty() {
+                if let Some(found) = entries.iter().find(|e| {
+                    e.exec_binary_name
+                        .as_deref()
+                        .is_some_and(|eb| eb.eq_ignore_ascii_case(cmd_base))
+                        && (e.slug.eq_ignore_ascii_case(&slug)
+                            || e.name.trim().eq_ignore_ascii_case(name_trimmed))
+                }) {
+                    return Some(found);
+                }
             }
         }
     }

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 
-use crate::models::{AppConfig, ManagedApp};
+use crate::models::{AppConfig, AppSequence, ManagedApp};
 
 /// Manages persistent storage of user settings, app catalog, and runtime PID files.
 #[derive(Debug, Clone)]
@@ -79,6 +79,10 @@ impl Storage {
         self.data_dir.join("apps.json")
     }
 
+    pub fn sequences_path(&self) -> PathBuf {
+        self.data_dir.join("sequences.json")
+    }
+
     pub fn ensure_dirs(&self) -> Result<(), String> {
         fs::create_dir_all(&self.config_dir).map_err(|e| {
             format!(
@@ -133,6 +137,27 @@ impl Storage {
         let body = serde_json::to_string_pretty(apps)
             .map_err(|e| format!("Failed serializing apps.json: {e}"))?;
         atomic_write(&self.apps_path(), body.as_bytes())
+    }
+
+    pub fn load_sequences(&self) -> Vec<AppSequence> {
+        let path = self.sequences_path();
+        match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
+                log::warn!(
+                    "Invalid sequences.json at {}: {err}; starting empty",
+                    path.display()
+                );
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn save_sequences(&self, sequences: &[AppSequence]) -> Result<(), String> {
+        self.ensure_dirs()?;
+        let body = serde_json::to_string_pretty(sequences)
+            .map_err(|e| format!("Failed serializing sequences.json: {e}"))?;
+        atomic_write(&self.sequences_path(), body.as_bytes())
     }
 
     pub fn write_pid_file(&self, slug: &str, pid: u32) -> Result<(), String> {
@@ -257,5 +282,48 @@ mod tests {
 
         storage.remove_pid_file("vite");
         assert!(!storage.read_pid_files().contains_key("vite"));
+    }
+
+    #[test]
+    fn round_trips_sequences_json() {
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::with_dirs(
+            dir.path().join("cfg"),
+            dir.path().join("data"),
+            dir.path().join("pids"),
+        );
+
+        let seq = AppSequence {
+            id: "seq:lemonade-stack".to_string(),
+            name: "Lemonade Stack".to_string(),
+            description: "Start lemond then web UI".to_string(),
+            steps: vec![
+                crate::models::SequenceStep {
+                    target: crate::models::SequenceStepTarget::ManagedApp {
+                        app_id: "cli:lemond".to_string(),
+                        label: "lemond".to_string(),
+                    },
+                    wait_after_secs: 2,
+                    wait_for_port: Some(8000),
+                    port_timeout_secs: 25,
+                    skip_if_running: true,
+                },
+                crate::models::SequenceStep {
+                    target: crate::models::SequenceStepTarget::OpenUrl {
+                        url: "http://localhost:8000".to_string(),
+                    },
+                    wait_after_secs: 0,
+                    wait_for_port: None,
+                    port_timeout_secs: 10,
+                    skip_if_running: false,
+                },
+            ],
+            launcher: None,
+            icon_path: None,
+        };
+
+        storage.save_sequences(std::slice::from_ref(&seq)).unwrap();
+        let loaded = storage.load_sequences();
+        assert_eq!(loaded, vec![seq]);
     }
 }

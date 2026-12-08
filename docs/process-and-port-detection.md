@@ -4,18 +4,20 @@ Simple App Manager monitors both applications launched from its own UI/shortcuts
 
 ---
 
-## 1. Root PID Resolution & Process Subtree Tracking
+## 1. Root PID Resolution, Low-Memory Polling & Subtree Tracking
 
-When polling processes via `sysinfo::System::refresh_processes_specifics` using `ProcessRefreshKind` with explicit `with_cmd(UpdateKind::Always)` and `with_environ(UpdateKind::OnlyIfNotSet)` (required so `proc.cmd()` and `proc.environ()` are populated even for processes started prior to Simple App Manager):
+To minimize resident RAM and idle CPU usage, `ProcessManager` initializes an empty `sysinfo::System` lazily on demand and polls processes via `refresh_processes_specifics` using a minimal `ProcessRefreshKind` (`with_exe(UpdateKind::OnlyIfNotSet)` and `with_cmd(UpdateKind::OnlyIfNotSet)`, omitting heavyweight `with_environ` caching for every OS PID):
 
 1. **In-Memory Tracked PIDs:** Any process spawned via `ProcessManager::launch_app` (after stripping any inherited `APPIMAGE`/`APPDIR`/`OWD`/`ARGV0` mount variables) is recorded in `tracked_pids[app.id]` and persisted to `<pid_dir>/<slug>.pid`.
-2. **Wrapper Runtime PID Files:** Linux `.desktop` wrappers write `echo $$ > <pid_dir>/<slug>.pid` prior to `exec`, preserving PID tracking even when an app is started from the OS application menu.
+2. **Wrapper Runtime PID Files:** Linux `.desktop` wrappers (including sequential launchers) write `echo $$ > <pid_dir>/<slug>.pid` prior to `exec`, preserving PID tracking even when an app is started from the OS application menu.
 3. **Heuristic Process Matching (`find_heuristic_root_pid` / `process_matches_app`):** When an app or standalone launcher was already running before Simple App Manager opened, `process_matches_app` matches:
    - Adopted wrapper paths or basenames in `proc.cmd()` / `proc.exe()`.
-   - For **AppImages**, `APPIMAGE=` environment variables (exact, canonicalized, or filename match—essential because mounted AppImages run from `/tmp/.mount_*`), as well as `cmd()`/`exe()` paths.
-   - For **JS Runners**, normalized forward-slash `npm`/`npx`/`bunx`/`pnpm`/`node`/`deno` command lines (including `process.title` rewrites), `npm_package_name=` environment variables, or executable names (excluding Simple App Manager's own PID).
+   - For **AppImages**, `exe()`/`cmd()` paths plus Linux on-demand targeted `/proc/<pid>/environ` reads (`APPIMAGE=`) checked only on relevant candidates (e.g. `AppRun` / mount paths).
+   - For **JS Runners**, normalized forward-slash `npm`/`npx`/`bunx`/`pnpm`/`node`/`deno` command lines (including `process.title` rewrites), targeted Linux `npm_package_name=` reads on Node/Bun candidates, or executable names (excluding Simple App Manager's own PID).
+   - For **CLI Programs (`AppKind::CliCommand`)**, binary path/basename matching and command argument tokens, with an explicit **generic-interpreter guard** (`sh`, `bash`, `zsh`, `python`, `node`, `bun`, `uv`, etc.) requiring matching arguments or `working_dir` so unrelated shell/Python sessions are never misclassified.
    - Multi-process matches pick the oldest topmost ancestor via `select_topmost_matched_pid`.
-4. **BFS Subtree Expansion (`collect_descendant_pids`):** Builds a `parent_pid -> children` map across all running OS processes and performs a breadth-first traversal starting from the root PID. This accurately aggregates RAM (`info.memory()`), CPU, and child worker sockets spawned by `npx` → `sh` → `node` or AppImage AppRun wrappers.
+4. **BFS Subtree Expansion (`collect_descendant_pids`):** Builds a `parent_pid -> children` map across running OS processes and performs a breadth-first traversal starting from the root PID. This aggregates RAM (`info.memory()`), CPU, and child worker sockets spawned by `npx` → `sh` → `node` or AppImage AppRun wrappers.
+5. **Adaptive Polling & Zero Idle Repaints:** The background poller skips expensive idle UI redraws using `snapshots_meaningfully_differ()` (suppressing repaints when visible RAM jitter stays within 1 MB and ignoring non-URL telemetry changes when minimized to tray), slows intervals when idle (8s visible with no running apps, 10s–20s hidden in tray), uses a 1.5s fast-poll window immediately after user actions, and calls `clear_cached_system()` when minimized to tray with no running apps.
 
 ---
 

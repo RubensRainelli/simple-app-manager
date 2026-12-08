@@ -16,9 +16,11 @@
 pub mod icons;
 pub mod modals;
 pub mod settings;
+pub mod terminal_tab;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,8 +31,8 @@ use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2};
 use crate::i18n::{
     app_added_toast, app_launched_toast, app_stopped_toast, appimage_moved_toast,
     filter_label_with_count, format_memory_mb, launcher_removed_toast, launcher_saved_toast,
-    resolve_language, running_on_port, self_update_available_text, self_update_ready_text, t,
-    update_done_toast, TextKey,
+    resolve_language, running_on_port, self_update_available_text, self_update_ready_text,
+    seq_completed_toast, seq_step_progress_text, t, update_done_toast, TextKey,
 };
 use crate::launcher::{
     create_or_update_launcher, move_appimage_to_dir, prepare_launcher_icon, remove_launcher,
@@ -38,13 +40,18 @@ use crate::launcher::{
 };
 use crate::license::{current_epoch_secs, is_acceptance_valid};
 use crate::models::{
-    slugify, AppConfig, AppFilter, AppKind, DiscoverySource, Language, LanguagePreference,
-    ManagedApp, RunnerStatus, RunningAppState, UpdateConfig,
+    slugify, AppConfig, AppFilter, AppKind, AppSequence, CliCheckStatus, DiscoverySource, Language,
+    LanguagePreference, ManagedApp, RunnerStatus, RunningAppState, SequenceStepTarget,
+    SystemDesktopApp, UpdateConfig,
 };
-use crate::process_manager::{open_url_in_browser, ProcessManager};
+use crate::process_manager::{open_url_in_browser, snapshots_meaningfully_differ, ProcessManager};
 use crate::scanner::{
     build_enriched_path, clean_appimage_display_name, dedicated_applications_dir,
     default_appimage_folders, is_path_in_downloads_dir, is_path_inside_any_dir, scan_all,
+    scan_system_desktop_apps, verify_cli_command,
+};
+use crate::sequence::{
+    create_or_update_sequence_launcher, execute_sequence, remove_sequence_launcher,
 };
 use crate::storage::Storage;
 use crate::tray::{TrayEvent, TrayHandle, TrayRunningItem, TrayStateSnapshot};
@@ -61,10 +68,12 @@ use self::modals::{
     MoveAppImagePromptState, PeflGateAction, PeflGateState, PendingLauncherCreation,
 };
 use self::settings::{show_settings_view, SelfUpdateUiStatus, SettingsAction, SettingsViewState};
+use self::terminal_tab::{show_terminal_and_sequences_tab, TerminalTabAction, TerminalTabState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Apps,
+    TerminalAndSequences,
     AddJs,
     AddAppImage,
     Settings,
@@ -89,6 +98,18 @@ enum BgMessage {
         runners: Vec<RunnerStatus>,
     },
     ProcessSnapshot(HashMap<String, RunningAppState>),
+    DesktopAppsScanned(Vec<SystemDesktopApp>),
+    SequenceProgress {
+        seq_id: String,
+        step_idx: usize,
+        total: usize,
+        label: String,
+    },
+    SequenceFinished {
+        seq_id: String,
+        name: String,
+        result: Result<(), String>,
+    },
     DownloadProgress {
         bytes: u64,
         total: Option<u64>,
@@ -108,10 +129,7 @@ enum BgMessage {
         app_id: String,
         result: Result<String, String>,
     },
-    SelfUpdateChecked {
-        result: Result<SelfUpdateInfo, String>,
-        manual: bool,
-    },
+    SelfUpdateChecked(Result<SelfUpdateInfo, String>),
     SelfUpdateProgress {
         bytes: u64,
         total: Option<u64>,
@@ -130,11 +148,18 @@ pub struct SimpleAppManagerApp {
     pefl_gate: PeflGateState,
 
     apps: Vec<ManagedApp>,
+    sequences: Vec<AppSequence>,
+    cli_statuses: HashMap<String, CliCheckStatus>,
     runners: Vec<RunnerStatus>,
     running_states: HashMap<String, RunningAppState>,
+    running_sequences: HashMap<String, String>,
     updating_app_ids: HashSet<String>,
 
     process_manager: Arc<Mutex<ProcessManager>>,
+    poller_apps: Arc<Mutex<Vec<ManagedApp>>>,
+    window_visible_flag: Arc<AtomicBool>,
+    fast_poll_until: Arc<Mutex<Option<Instant>>>,
+
     launcher_paths: LauncherPaths,
     icon_cache: AppIconCache,
 
@@ -161,6 +186,9 @@ pub struct SimpleAppManagerApp {
     add_js_state: AddJsAppState,
     add_appimage_state: AddAppImageState,
     settings_state: SettingsViewState,
+    terminal_tab_state: TerminalTabState,
+    system_desktop_apps: Option<Vec<SystemDesktopApp>>,
+    desktop_apps_scanning: bool,
 
     self_appimage_path: Option<PathBuf>,
     self_update_info: Option<SelfUpdateInfo>,
@@ -187,10 +215,16 @@ impl SimpleAppManagerApp {
         let pefl_gate = PeflGateState::new(lang);
 
         let apps = storage.load_apps();
+        let sequences = storage.load_sequences();
+        let enriched_init = build_enriched_path();
+        let cli_statuses = verify_all_cli_apps(&apps, &enriched_init);
         let launcher_paths = LauncherPaths::system_default(storage.pid_dir().to_path_buf());
         let process_manager = Arc::new(Mutex::new(ProcessManager::new(
             storage.pid_dir().to_path_buf(),
         )));
+        let poller_apps = Arc::new(Mutex::new(apps.clone()));
+        let window_visible_flag = Arc::new(AtomicBool::new(true));
+        let fast_poll_until = Arc::new(Mutex::new(Some(Instant::now() + Duration::from_secs(6))));
 
         let (bg_tx, bg_rx) = mpsc::channel();
         let default_appimage_dir = default_appimage_folders()
@@ -206,10 +240,16 @@ impl SimpleAppManagerApp {
             pefl_approved,
             pefl_gate,
             apps,
+            sequences,
+            cli_statuses,
             runners: Vec::new(),
             running_states: HashMap::new(),
+            running_sequences: HashMap::new(),
             updating_app_ids: HashSet::new(),
             process_manager,
+            poller_apps,
+            window_visible_flag,
+            fast_poll_until,
             launcher_paths,
             icon_cache: AppIconCache::default(),
             active_tab: ActiveTab::Apps,
@@ -231,6 +271,9 @@ impl SimpleAppManagerApp {
             add_js_state: AddJsAppState::default(),
             add_appimage_state: AddAppImageState::with_default_folder(default_appimage_dir),
             settings_state: SettingsViewState::default(),
+            terminal_tab_state: TerminalTabState::default(),
+            system_desktop_apps: None,
+            desktop_apps_scanning: false,
             self_appimage_path,
             self_update_info: None,
             self_update_checking: false,
@@ -245,8 +288,9 @@ impl SimpleAppManagerApp {
         app.apply_theme(&cc.egui_ctx);
         app.start_background_scan(&cc.egui_ctx);
         app.start_process_poller(&cc.egui_ctx);
+        // Self-update check executes automatically ONCE at startup only
         if app.config.check_self_updates_on_startup {
-            app.start_self_update_check(&cc.egui_ctx, false);
+            app.start_self_update_check(&cc.egui_ctx);
         }
         app.sync_tray();
         app
@@ -286,25 +330,89 @@ impl SimpleAppManagerApp {
         });
     }
 
+    fn sync_poller_apps(&self) {
+        if let Ok(mut guard) = self.poller_apps.lock() {
+            *guard = self.apps.clone();
+        }
+    }
+
+    fn bump_fast_poll(&self) {
+        if let Ok(mut guard) = self.fast_poll_until.lock() {
+            *guard = Some(Instant::now() + Duration::from_secs(15));
+        }
+    }
+
     fn start_process_poller(&self, ctx: &egui::Context) {
         let pm = Arc::clone(&self.process_manager);
-        let storage = self.storage.clone();
+        let poller_apps = Arc::clone(&self.poller_apps);
+        let visible_flag = Arc::clone(&self.window_visible_flag);
+        let fast_poll = Arc::clone(&self.fast_poll_until);
         let tx = self.bg_tx.clone();
         let ctx_clone = ctx.clone();
-        let interval = Duration::from_millis(self.config.poll_interval_ms.max(800));
+        let base_interval_ms = self.config.poll_interval_ms.max(1500);
 
-        thread::spawn(move || loop {
-            let apps = storage.load_apps();
-            let snapshot = if let Ok(mut guard) = pm.lock() {
-                guard.refresh_running_states(&apps)
-            } else {
-                HashMap::new()
-            };
-            if tx.send(BgMessage::ProcessSnapshot(snapshot)).is_err() {
-                break;
+        thread::spawn(move || {
+            let mut last_snapshot: HashMap<String, RunningAppState> = HashMap::new();
+            let mut sent_once = false;
+            loop {
+                let apps = poller_apps.lock().map(|g| g.clone()).unwrap_or_default();
+                let visible = visible_flag.load(Ordering::Relaxed);
+                let snapshot = if let Ok(mut guard) = pm.lock() {
+                    let snap = guard.refresh_running_states(&apps);
+                    if !visible && snap.is_empty() {
+                        guard.clear_cached_system();
+                    }
+                    snap
+                } else {
+                    HashMap::new()
+                };
+
+                if !sent_once || snapshots_meaningfully_differ(&last_snapshot, &snapshot, visible) {
+                    if tx
+                        .send(BgMessage::ProcessSnapshot(snapshot.clone()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    ctx_clone.request_repaint();
+                    sent_once = true;
+                }
+                last_snapshot = snapshot;
+
+                let in_fast = fast_poll
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|until| Instant::now() < until);
+                let target_wait = if in_fast {
+                    Duration::from_millis(1500)
+                } else if visible && !last_snapshot.is_empty() {
+                    Duration::from_millis(base_interval_ms)
+                } else if visible {
+                    Duration::from_secs(8)
+                } else if !last_snapshot.is_empty() {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_secs(20)
+                };
+
+                let mut elapsed = Duration::ZERO;
+                let step = Duration::from_secs(1);
+                while elapsed < target_wait {
+                    let chunk = (target_wait - elapsed).min(step);
+                    thread::sleep(chunk);
+                    elapsed += chunk;
+                    let now_visible = visible_flag.load(Ordering::Relaxed);
+                    let now_fast = fast_poll
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .is_some_and(|until| Instant::now() < until);
+                    if (!visible && now_visible) || (!in_fast && now_fast) {
+                        break;
+                    }
+                }
             }
-            ctx_clone.request_repaint();
-            thread::sleep(interval);
         });
     }
 
@@ -325,8 +433,10 @@ impl SimpleAppManagerApp {
     }
 
     fn save_all_state(&self) {
+        self.sync_poller_apps();
         let _ = self.storage.save_config(&self.config);
         let _ = self.storage.save_apps(&self.apps);
+        let _ = self.storage.save_sequences(&self.sequences);
     }
 
     fn sync_tray(&mut self) {
@@ -390,6 +500,7 @@ impl SimpleAppManagerApp {
                     self.pending_browser_open
                         .insert(app.id.clone(), Instant::now());
                 }
+                self.bump_fast_poll();
                 self.trigger_immediate_process_refresh(ctx);
             }
             Err(err) => {
@@ -422,6 +533,7 @@ impl SimpleAppManagerApp {
                 self.pending_browser_open.remove(app_id);
                 self.set_toast(app_stopped_toast(self.lang, &app.name), ToastLevel::Info);
                 self.sync_tray();
+                self.bump_fast_poll();
                 self.trigger_immediate_process_refresh(ctx);
             }
             Err(err) => {
@@ -489,6 +601,9 @@ impl SimpleAppManagerApp {
                     ctx_clone.request_repaint();
                 });
             }
+            AppKind::CliCommand { .. } => {
+                self.updating_app_ids.remove(&app.id);
+            }
         }
     }
 
@@ -535,21 +650,18 @@ impl SimpleAppManagerApp {
         });
     }
 
-    fn start_self_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+    fn start_self_update_check(&mut self, ctx: &egui::Context) {
         if self.self_update_checking || self.self_update_downloading {
             return;
         }
         self.self_update_checking = true;
-        if manual {
-            self.self_update_error = None;
-        }
         let tx = self.bg_tx.clone();
         let ctx_clone = ctx.clone();
         let self_path = self.self_appimage_path.clone();
 
         thread::spawn(move || {
             let result = check_self_update(CURRENT_APP_VERSION, self_path);
-            let _ = tx.send(BgMessage::SelfUpdateChecked { result, manual });
+            let _ = tx.send(BgMessage::SelfUpdateChecked(result));
             ctx_clone.request_repaint();
         });
     }
@@ -616,7 +728,9 @@ impl SimpleAppManagerApp {
                     self.runners = runners;
                     self.scanning = false;
                     self.icon_cache.clear();
-                    let _ = self.storage.save_apps(&self.apps);
+                    self.cli_statuses = verify_all_cli_apps(&self.apps, &build_enriched_path());
+                    self.save_all_state();
+                    self.bump_fast_poll();
                     self.trigger_immediate_process_refresh(ctx);
                 }
                 BgMessage::ProcessSnapshot(snapshot) => {
@@ -640,6 +754,38 @@ impl SimpleAppManagerApp {
                     }
 
                     self.sync_tray();
+                }
+                BgMessage::DesktopAppsScanned(dapps) => {
+                    self.system_desktop_apps = Some(dapps);
+                    self.desktop_apps_scanning = false;
+                }
+                BgMessage::SequenceProgress {
+                    seq_id,
+                    step_idx,
+                    total,
+                    label,
+                } => {
+                    self.running_sequences.insert(
+                        seq_id,
+                        seq_step_progress_text(self.lang, step_idx, total, &label),
+                    );
+                }
+                BgMessage::SequenceFinished {
+                    seq_id,
+                    name,
+                    result,
+                } => {
+                    self.running_sequences.remove(&seq_id);
+                    match result {
+                        Ok(()) => {
+                            self.set_toast(seq_completed_toast(self.lang, &name), ToastLevel::Info);
+                        }
+                        Err(err) => {
+                            self.set_toast(err, ToastLevel::Error);
+                        }
+                    }
+                    self.bump_fast_poll();
+                    self.trigger_immediate_process_refresh(ctx);
                 }
                 BgMessage::DownloadProgress { bytes, total } => {
                     self.add_appimage_state.progress_bytes = bytes;
@@ -766,27 +912,14 @@ impl SimpleAppManagerApp {
                         }
                     }
                 }
-                BgMessage::SelfUpdateChecked { result, manual } => {
+                BgMessage::SelfUpdateChecked(result) => {
                     self.self_update_checking = false;
-                    match result {
-                        Ok(info) => {
-                            self.self_update_error = None;
-                            if info.is_update_available {
-                                self.self_update_banner_dismissed = false;
-                            } else if manual {
-                                self.set_toast(
-                                    t(self.lang, TextKey::SelfUpdateUpToDate),
-                                    ToastLevel::Info,
-                                );
-                            }
-                            self.self_update_info = Some(info);
+                    if let Ok(info) = result {
+                        self.self_update_error = None;
+                        if info.is_update_available {
+                            self.self_update_banner_dismissed = false;
                         }
-                        Err(err) => {
-                            if manual {
-                                self.self_update_error = Some(err.clone());
-                                self.set_toast(err, ToastLevel::Error);
-                            }
-                        }
+                        self.self_update_info = Some(info);
                     }
                 }
                 BgMessage::SelfUpdateProgress { bytes, total } => {
@@ -816,26 +949,50 @@ impl SimpleAppManagerApp {
         }
     }
 
+    fn on_window_hidden_to_tray(&mut self) {
+        self.window_visible = false;
+        self.window_visible_flag.store(false, Ordering::Relaxed);
+        self.icon_cache.clear();
+        if self.terminal_tab_state.seq_editor.is_none() {
+            self.system_desktop_apps = None;
+        }
+        if self.running_states.is_empty() {
+            if let Ok(mut guard) = self.process_manager.lock() {
+                guard.clear_cached_system();
+            }
+        }
+    }
+
+    fn on_window_shown(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
+        self.window_visible_flag.store(true, Ordering::Relaxed);
+        self.bump_fast_poll();
+        self.trigger_immediate_process_refresh(ctx);
+    }
+
     fn drain_tray_events(&mut self, ctx: &egui::Context) {
         let events: Vec<TrayEvent> = self.tray_rx.try_iter().collect();
         for ev in events {
             match ev {
                 TrayEvent::ShowWindow => {
-                    self.window_visible = true;
+                    self.on_window_shown(ctx);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     self.sync_tray();
                 }
                 TrayEvent::HideWindow => {
-                    self.window_visible = false;
+                    self.on_window_hidden_to_tray();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     self.sync_tray();
                 }
                 TrayEvent::ToggleWindow => {
-                    self.window_visible = !self.window_visible;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.window_visible));
-                    if self.window_visible {
+                    let next_visible = !self.window_visible;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(next_visible));
+                    if next_visible {
+                        self.on_window_shown(ctx);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    } else {
+                        self.on_window_hidden_to_tray();
                     }
                     self.sync_tray();
                 }
@@ -871,7 +1028,7 @@ impl SimpleAppManagerApp {
         }
         if self.config.close_to_tray && self.tray.is_some() && self.pefl_approved {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.window_visible = false;
+            self.on_window_hidden_to_tray();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.sync_tray();
         } else if let Some(tray) = &mut self.tray {
@@ -986,6 +1143,16 @@ impl SimpleAppManagerApp {
             } => {
                 *ea = extra_args;
                 *wd = working_dir;
+            }
+            AppKind::CliCommand {
+                extra_args: ea,
+                working_dir: wd,
+                run_in_terminal: rt,
+                ..
+            } => {
+                *ea = extra_args;
+                *wd = working_dir;
+                *rt = editor.terminal;
             }
         }
 
@@ -1132,12 +1299,19 @@ impl SimpleAppManagerApp {
     fn draw_apps_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let lang = self.lang;
 
-        // Filter counts
-        let total_count = self.apps.len();
-        let with_launcher_count = self.apps.iter().filter(|a| a.has_active_launcher()).count();
-        let without_launcher_count = total_count.saturating_sub(with_launcher_count);
-        let running_count = self
+        // Filter counts (Terminal CLI commands live in the dedicated Terminal & Sequences tab)
+        let dashboard_apps: Vec<&ManagedApp> = self
             .apps
+            .iter()
+            .filter(|a| !a.kind.is_cli_command())
+            .collect();
+        let total_count = dashboard_apps.len();
+        let with_launcher_count = dashboard_apps
+            .iter()
+            .filter(|a| a.has_active_launcher())
+            .count();
+        let without_launcher_count = total_count.saturating_sub(with_launcher_count);
+        let running_count = dashboard_apps
             .iter()
             .filter(|a| self.running_states.contains_key(&a.id))
             .count();
@@ -1176,7 +1350,7 @@ impl SimpleAppManagerApp {
             ui.add_space(6.0);
         }
 
-        if self.apps.is_empty() {
+        if total_count == 0 {
             egui::Frame::group(ui.style())
                 .inner_margin(Margin::same(24))
                 .show(ui, |ui| {
@@ -1202,6 +1376,7 @@ impl SimpleAppManagerApp {
         let filtered_apps: Vec<ManagedApp> = self
             .apps
             .iter()
+            .filter(|app| !app.kind.is_cli_command())
             .filter(|app| match self.filter {
                 AppFilter::All => true,
                 AppFilter::WithLauncher => app.has_active_launcher(),
@@ -1215,6 +1390,7 @@ impl SimpleAppManagerApp {
                 let extra_str = match &app.kind {
                     AppKind::JsRunner { package, .. } => package.to_ascii_lowercase(),
                     AppKind::AppImage { path, .. } => path.to_string_lossy().to_ascii_lowercase(),
+                    AppKind::CliCommand { command, .. } => command.to_ascii_lowercase(),
                 };
                 app.name.to_ascii_lowercase().contains(&query)
                     || app.description.to_ascii_lowercase().contains(&query)
@@ -1395,6 +1571,7 @@ impl SimpleAppManagerApp {
                                         AppKind::AppImage { path, .. } => {
                                             path.to_string_lossy().into_owned()
                                         }
+                                        AppKind::CliCommand { command, .. } => command.clone(),
                                     };
                                     ui.label(RichText::new(sub_detail).small().monospace().weak());
 
@@ -1504,6 +1681,7 @@ impl SimpleAppManagerApp {
             if let Some(idx) = self.apps.iter().position(|a| a.id == id) {
                 let mut app = self.apps.remove(idx);
                 let _ = remove_launcher(&mut app, &self.launcher_paths);
+                self.cli_statuses.remove(&id);
                 self.save_all_state();
             }
         }
@@ -1556,6 +1734,11 @@ impl eframe::App for SimpleAppManagerApp {
                     &mut self.active_tab,
                     ActiveTab::Apps,
                     t(lang, TextKey::TabApps),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ActiveTab::TerminalAndSequences,
+                    t(lang, TextKey::TabTerminalAndSequences),
                 );
                 ui.selectable_value(
                     &mut self.active_tab,
@@ -1770,6 +1953,282 @@ impl eframe::App for SimpleAppManagerApp {
 
             match self.active_tab {
                 ActiveTab::Apps => self.draw_apps_dashboard(ui, ctx),
+                ActiveTab::TerminalAndSequences => {
+                    match show_terminal_and_sequences_tab(
+                        ui,
+                        lang,
+                        &self.apps,
+                        &self.cli_statuses,
+                        &self.running_states,
+                        &self.sequences,
+                        &self.running_sequences,
+                        self.system_desktop_apps.as_deref(),
+                        self.desktop_apps_scanning,
+                        &mut self.terminal_tab_state,
+                    ) {
+                        TerminalTabAction::None => {}
+                        TerminalTabAction::CheckCliInput(cmd) => {
+                            let enriched = build_enriched_path();
+                            self.terminal_tab_state.cli_editor.check_result =
+                                Some(verify_cli_command(&cmd, &enriched));
+                        }
+                        TerminalTabAction::SaveCliApp(boxed_app) => {
+                            let mut app = *boxed_app;
+                            let enriched = build_enriched_path();
+                            if let AppKind::CliCommand { command, .. } = &app.kind {
+                                self.cli_statuses
+                                    .insert(app.id.clone(), verify_cli_command(command, &enriched));
+                            }
+                            if app.has_active_launcher() {
+                                let cats = app
+                                    .launcher
+                                    .as_ref()
+                                    .map(|l| l.categories.clone())
+                                    .filter(|c| !c.is_empty())
+                                    .unwrap_or_else(|| vec!["Utility".to_string()]);
+                                let terminal = match &app.kind {
+                                    AppKind::CliCommand {
+                                        run_in_terminal, ..
+                                    } => *run_in_terminal,
+                                    _ => false,
+                                };
+                                let icon = app.icon_path.clone();
+                                if let Err(e) = create_or_update_launcher(
+                                    &mut app,
+                                    &self.launcher_paths,
+                                    &enriched,
+                                    cats,
+                                    terminal,
+                                    icon.as_deref(),
+                                ) {
+                                    self.set_toast(e, ToastLevel::Error);
+                                }
+                            }
+                            let name = app.name.clone();
+                            if let Some(existing) = self.apps.iter_mut().find(|a| a.id == app.id) {
+                                *existing = app;
+                            } else {
+                                self.apps.push(app);
+                            }
+                            self.save_all_state();
+                            self.bump_fast_poll();
+                            self.trigger_immediate_process_refresh(ctx);
+                            self.set_toast(app_added_toast(lang, &name), ToastLevel::Info);
+                        }
+                        TerminalTabAction::VerifyCliApp(id) => {
+                            let cmd_opt = self.apps.iter().find(|a| a.id == id).and_then(|a| {
+                                if let AppKind::CliCommand { command, .. } = &a.kind {
+                                    Some(command.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(command) = cmd_opt {
+                                let enriched = build_enriched_path();
+                                self.cli_statuses
+                                    .insert(id, verify_cli_command(&command, &enriched));
+                            }
+                        }
+                        TerminalTabAction::LaunchApp(id) => {
+                            self.launch_app_by_id(&id, ctx);
+                        }
+                        TerminalTabAction::StopApp(id, force) => {
+                            self.stop_app_by_id(&id, force, ctx);
+                        }
+                        TerminalTabAction::OpenUrl(url) => {
+                            if let Err(e) = open_url_in_browser(&url) {
+                                self.set_toast(e, ToastLevel::Error);
+                            }
+                        }
+                        TerminalTabAction::EditAppLauncher(app) => {
+                            self.launcher_editor = Some(LauncherEditorState::from_app(&app));
+                        }
+                        TerminalTabAction::RemoveCliApp(id) => {
+                            if let Some(idx) = self.apps.iter().position(|a| a.id == id) {
+                                let mut app = self.apps.remove(idx);
+                                let _ = remove_launcher(&mut app, &self.launcher_paths);
+                                self.cli_statuses.remove(&id);
+                                self.save_all_state();
+                            }
+                        }
+                        TerminalTabAction::RequestDesktopAppsScan => {
+                            if !self.desktop_apps_scanning {
+                                self.desktop_apps_scanning = true;
+                                let tx = self.bg_tx.clone();
+                                let ctx_clone = ctx.clone();
+                                thread::spawn(move || {
+                                    let dapps = scan_system_desktop_apps();
+                                    let _ = tx.send(BgMessage::DesktopAppsScanned(dapps));
+                                    ctx_clone.request_repaint();
+                                });
+                            }
+                        }
+                        TerminalTabAction::SaveSequence(boxed_seq) => {
+                            let mut seq = *boxed_seq;
+                            if seq.has_active_launcher() {
+                                let enriched = build_enriched_path();
+                                let icon = seq.icon_path.clone();
+                                if let Err(e) = create_or_update_sequence_launcher(
+                                    &mut seq,
+                                    &self.apps,
+                                    &self.launcher_paths,
+                                    &enriched,
+                                    icon.as_deref(),
+                                ) {
+                                    self.set_toast(e, ToastLevel::Error);
+                                }
+                            }
+                            let name = seq.name.clone();
+                            if let Some(existing) =
+                                self.sequences.iter_mut().find(|s| s.id == seq.id)
+                            {
+                                *existing = seq;
+                            } else {
+                                self.sequences.push(seq);
+                            }
+                            self.save_all_state();
+                            self.set_toast(app_added_toast(lang, &name), ToastLevel::Info);
+                        }
+                        TerminalTabAction::RemoveSequence(id) => {
+                            if let Some(idx) = self.sequences.iter().position(|s| s.id == id) {
+                                let mut seq = self.sequences.remove(idx);
+                                let _ = remove_sequence_launcher(&mut seq, &self.launcher_paths);
+                                self.save_all_state();
+                            }
+                        }
+                        TerminalTabAction::RunSequence(seq_id) => {
+                            if !self.running_sequences.contains_key(&seq_id) {
+                                if let Some(seq) =
+                                    self.sequences.iter().find(|s| s.id == seq_id).cloned()
+                                {
+                                    let total = seq.steps.len().max(1);
+                                    self.running_sequences.insert(
+                                        seq.id.clone(),
+                                        seq_step_progress_text(lang, 1, total, &seq.name),
+                                    );
+                                    let apps = self.apps.clone();
+                                    let runners = self.runners.clone();
+                                    let pm = Arc::clone(&self.process_manager);
+                                    let enriched = build_enriched_path();
+                                    let tx = self.bg_tx.clone();
+                                    let ctx_clone = ctx.clone();
+                                    let seq_id_prog = seq.id.clone();
+                                    let tx_prog = tx.clone();
+                                    let ctx_prog = ctx_clone.clone();
+                                    let name = seq.name.clone();
+
+                                    self.bump_fast_poll();
+                                    thread::spawn(move || {
+                                        let result = execute_sequence(
+                                            &seq,
+                                            &apps,
+                                            &runners,
+                                            &enriched,
+                                            &pm,
+                                            move |step_idx, total_steps, label| {
+                                                let _ = tx_prog.send(BgMessage::SequenceProgress {
+                                                    seq_id: seq_id_prog.clone(),
+                                                    step_idx,
+                                                    total: total_steps,
+                                                    label,
+                                                });
+                                                ctx_prog.request_repaint();
+                                            },
+                                        );
+                                        let _ = tx.send(BgMessage::SequenceFinished {
+                                            seq_id,
+                                            name,
+                                            result,
+                                        });
+                                        ctx_clone.request_repaint();
+                                    });
+                                }
+                            }
+                        }
+                        TerminalTabAction::StopSequence(seq_id) => {
+                            let step_ids: Vec<String> = self
+                                .sequences
+                                .iter()
+                                .find(|s| s.id == seq_id)
+                                .map(|seq| {
+                                    seq.steps
+                                        .iter()
+                                        .rev()
+                                        .filter_map(|st| match &st.target {
+                                            SequenceStepTarget::ManagedApp { app_id, .. } => {
+                                                Some(app_id.clone())
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for app_id in step_ids {
+                                if self.running_states.contains_key(&app_id) {
+                                    self.stop_app_by_id(&app_id, false, ctx);
+                                }
+                            }
+                        }
+                        TerminalTabAction::CreateSequenceLauncher(seq_id) => {
+                            let apps_snapshot = self.apps.clone();
+                            let paths = self.launcher_paths.clone();
+                            let enriched = build_enriched_path();
+                            let res: Result<Option<String>, String> = if let Some(seq) =
+                                self.sequences.iter_mut().find(|s| s.id == seq_id)
+                            {
+                                let icon_opt = seq.icon_path.clone();
+                                let name = seq.name.clone();
+                                create_or_update_sequence_launcher(
+                                    seq,
+                                    &apps_snapshot,
+                                    &paths,
+                                    &enriched,
+                                    icon_opt.as_deref(),
+                                )
+                                .map(|_| Some(name))
+                            } else {
+                                Ok(None)
+                            };
+                            match res {
+                                Ok(Some(name)) => {
+                                    self.save_all_state();
+                                    self.set_toast(
+                                        launcher_saved_toast(lang, &name),
+                                        ToastLevel::Info,
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    self.set_toast(e, ToastLevel::Error);
+                                }
+                            }
+                        }
+                        TerminalTabAction::RemoveSequenceLauncher(seq_id) => {
+                            let paths = self.launcher_paths.clone();
+                            let res = if let Some(seq) =
+                                self.sequences.iter_mut().find(|s| s.id == seq_id)
+                            {
+                                let name = seq.name.clone();
+                                remove_sequence_launcher(seq, &paths).map(|()| name)
+                            } else {
+                                Ok(String::new())
+                            };
+                            match res {
+                                Ok(name) if !name.is_empty() => {
+                                    self.save_all_state();
+                                    self.set_toast(
+                                        launcher_removed_toast(lang, &name),
+                                        ToastLevel::Info,
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    self.set_toast(e, ToastLevel::Error);
+                                }
+                            }
+                        }
+                    }
+                }
                 ActiveTab::AddJs => {
                     match show_add_js_view(
                         ui,
@@ -1919,9 +2378,6 @@ impl eframe::App for SimpleAppManagerApp {
                         SettingsAction::RefreshRunners => {
                             self.start_background_scan(ctx);
                         }
-                        SettingsAction::CheckSelfUpdates => {
-                            self.start_self_update_check(ctx, true);
-                        }
                         SettingsAction::ApplySelfUpdate => {
                             self.start_self_appimage_update(ctx);
                         }
@@ -1993,7 +2449,7 @@ impl eframe::App for SimpleAppManagerApp {
     }
 }
 
-fn draw_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
+pub(crate) fn draw_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(
             color.r(),
@@ -2007,4 +2463,17 @@ fn draw_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(label).color(color).small().strong());
         });
+}
+
+fn verify_all_cli_apps(
+    apps: &[ManagedApp],
+    enriched_path: &str,
+) -> HashMap<String, CliCheckStatus> {
+    let mut map = HashMap::new();
+    for app in apps {
+        if let AppKind::CliCommand { command, .. } = &app.kind {
+            map.insert(app.id.clone(), verify_cli_command(command, enriched_path));
+        }
+    }
+    map
 }

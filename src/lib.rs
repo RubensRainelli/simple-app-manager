@@ -21,6 +21,7 @@ pub mod license;
 pub mod models;
 pub mod process_manager;
 pub mod scanner;
+pub mod sequence;
 pub mod storage;
 pub mod tray;
 pub mod ui;

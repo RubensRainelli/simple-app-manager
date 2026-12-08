@@ -2,9 +2,10 @@
 
 ## 1. JS Runner & Version Manager Discovery (`src/scanner.rs`)
 
-Desktop GUI sessions launched from a display manager or application launcher often inherit a minimal `PATH` that excludes user-installed Node.js/Bun/pnpm version managers. To ensure `npx`, `bunx`, and `pnpx` work reliably without opening an interactive shell, `collect_version_manager_bin_dirs()` inspects:
+Desktop GUI sessions launched from a display manager or application launcher often inherit a minimal `PATH` that excludes user-installed Node.js/Bun/pnpm version managers or local user binaries. To ensure `npx`, `bunx`, `pnpx`, and CLI daemons (such as `lemond`) resolve reliably without opening an interactive shell, `collect_version_manager_bin_dirs()` inspects:
 
 - Current `PATH`
+- **User & System Bin Directories:** `~/.local/bin`, `~/.cargo/bin`, `~/bin`, plus `/usr/local/bin` and `/usr/bin` on Linux
 - **nvm:** `$NVM_DIR/versions/node/*/bin`, `~/.nvm/versions/node/*/bin`, `/opt/nvm/current/bin`, `%NVM_HOME%`, `%APPDATA%\nvm`
 - **fnm:** `$FNM_DIR/node-versions/*/installation/bin`, `~/.local/share/fnm`, `~/.fnm`
 - **Volta:** `$VOLTA_HOME/bin`, `~/.volta/bin`, `%LOCALAPPDATA%\Volta\bin`
@@ -12,18 +13,19 @@ Desktop GUI sessions launched from a display manager or application launcher oft
 - **pnpm:** `$PNPM_HOME`, `~/.local/share/pnpm`, `~/Library/pnpm`, `%LOCALAPPDATA%\pnpm`
 - **Homebrew (macOS):** `/opt/homebrew/bin` (Apple Silicon) and `/usr/local/bin` (Intel)
 
-These directories are merged into an enriched `PATH` string (`build_enriched_path()`) that is embedded directly into generated launcher scripts and child process environments.
+These directories are merged into an enriched `PATH` string (`build_enriched_path()`) that is embedded directly into generated launcher scripts and child process environments, and used by `verify_cli_command()` to verify whether a CLI program exists on disk or in `PATH`.
 
-### `package.json` & Cache Scanning
+### `package.json`, Cache, & Lazy Desktop App Scanning
 - **`_npx` cache (`scan_npx_cache_dir`):** Inspects `$NPM_CONFIG_CACHE/_npx/*`, `~/.npm/_npx/*`, and platform cache directories, reading `dependencies` keys in each hash folder's `package.json` and resolving metadata/binaries from `node_modules/<pkg>/package.json`.
 - **Global JS packages (`scan_global_js_dir`):** Scans global `node_modules` (including `@scope/package` directories) and keeps packages exposing a `"bin"` string or object.
 - **Pre-existing Linux launchers (`discover_apps_from_linux_launchers`):** Scans `~/.local/share/applications/*.desktop` entries and referenced POSIX wrappers in `~/.local/bin/*`, adopting manually created `npx`/`bunx`/`pnpx` or `.AppImage` launchers alongside their custom icons, comments, working directories, and extra arguments without creating duplicates.
 - **AppImage folders (`scan_appimage_folders`, default on Linux):** Walks `~/Applications`, `~/AppImages`, `~/.local/bin`, `~/Downloads` / `~/Scaricati` / XDG `download_dir`, and user-configured folders up to depth 2, matching `.AppImage`/`.appimage` files and normalizing display titles (`clean_appimage_display_name`).
-- **Live running AppImages (`scan_running_appimages`, Linux):** Inspects `APPIMAGE` environment variables on active OS processes so even an `.AppImage` started from a custom folder before opening Simple App Manager is discovered and tracked automatically.
+- **Live running AppImages (`scan_running_appimages`, Linux):** Reads lightweight `/proc/<pid>/exe` symlinks directly and only inspects `/proc/<pid>/environ` on matching mount/AppRun candidates—avoiding allocating a heavyweight global process table during filesystem scans.
+- **On-demand Desktop Apps (`scan_system_desktop_apps`):** Scans installed desktop apps (`.desktop` entries on Linux, `.app` bundles on macOS, Start Menu `.lnk` shortcuts on Windows) lazily only when the user opens the **Installed Desktop Apps** picker source inside the sequence editor.
 
 ---
 
-## 2. Cross-Platform System Launchers (`src/launcher.rs`)
+## 2. Cross-Platform System Launchers & Sequences (`src/launcher.rs`, `src/sequence.rs`)
 
 ### Linux (`X11` & `Wayland`)
 When creating or editing a launcher (`create_or_update_launcher`), Simple App Manager preserves pre-existing adopted `.desktop` / wrapper file paths in-place when available (so manual launchers aren't duplicated as `sam-*`), or generates a new pair under slug `<slug>`:
@@ -33,21 +35,28 @@ When creating or editing a launcher (`create_or_update_launcher`), Simple App Ma
    - Safely runs `<appimage> --appimage-extract .DirIcon` inside a temporary directory with a 4-second timeout and resolves `.DirIcon` symlinks; otherwise
    - Generates a crisp 256×256 SVG monogram fallback icon.
 2. **POSIX wrapper (`~/.local/bin/sam-<slug>`, mode `0755`, or adopted wrapper path):**
-   - Exports the enriched `PATH` (so version managers always resolve even from GNOME/KDE/Noctalia/Rofi/Wofi).
+   - Exports the enriched `PATH` (so version managers and CLI tools always resolve even from GNOME/KDE/Noctalia/Rofi/Wofi).
    - Writes `echo $$ > "<pid_dir>/<slug>.pid"` immediately before `exec`.
-   - Applies optional working directory (`cd`) and POSIX shell-quoted arguments, passing `"$@"` through to the AppImage or JS runner (`npx --yes`, `bunx`, or `pnpx`).
+   - Applies optional working directory (`cd`) and POSIX shell-quoted arguments, passing `"$@"` through to the AppImage, JS runner (`npx --yes`, `bunx`, `pnpx`), or `AppKind::CliCommand` executable.
+   - When `run_in_terminal` is enabled on a CLI tool, wraps execution in the first available Linux terminal emulator (`x-terminal-emulator`, `kitty`, `alacritty`, `wezterm`, `foot`, `ghostty`, `konsole`, `gnome-terminal`, `xfce4-terminal`, or `xterm`).
 3. **Desktop entry (`~/.local/share/applications/sam-<slug>.desktop`, or adopted `.desktop` path):**
    - Standard Freedesktop v1.0 entry with `Exec`, `Icon`, `Terminal`, `Categories`, `StartupNotify=true`, and `X-SimpleAppManager-Id`.
    - Calls `update-desktop-database` best-effort so desktop menus pick up changes immediately.
 
+### Sequential App Launchers (`src/sequence.rs`)
+The **Terminal & Sequences** tab allows composing ordered multi-step pipelines (`AppSequence`):
+- Each `SequenceStep` targets a **Terminal CLI Program**, a **Managed App** (JS/AppImage), an installed **Desktop App**, or a **Web URL**, with optional **Wait for TCP Port** readiness polling (`wait_for_local_port`), fixed post-step **Delay (s)**, and **Skip if already running**.
+- Clicking **Run Sequence** runs steps sequentially via `execute_sequence()` on a background thread with live progress badges.
+- Clicking **Create OS Launcher** calls `create_or_update_sequence_launcher()` to generate a standalone `.desktop` + POSIX wrapper (Linux), `.cmd`/`.vbs`/`.lnk` (Windows), or `.app` bundle (macOS) that executes the full sequence—including `sam_port_open` readiness checks, PID tracking (`<pid_dir>/<slug>.pid`), delays, desktop launches, and browser URL opening—even when Simple App Manager itself is closed.
+
 ### Windows (`10` / `11`)
-1. **Batch runner (`%LOCALAPPDATA%\simple-app-manager\wrappers\sam-<slug>.cmd`):** Prepends discovered Node/Bun/pnpm paths and runs the target package or executable.
-2. **Silent VBS launcher (`%LOCALAPPDATA%\simple-app-manager\wrappers\sam-<slug>.vbs`):** Runs `WshShell.Run """<cmd>""", 0, False` so GUI/web tools launch cleanly with zero flashing console window (unless the user explicitly selects terminal mode).
+1. **Batch runner (`%LOCALAPPDATA%\simple-app-manager\wrappers\sam-<slug>.cmd`):** Prepends discovered Node/Bun/pnpm paths and runs the target package, CLI command, or multi-step sequence.
+2. **Silent VBS launcher (`%LOCALAPPDATA%\simple-app-manager\wrappers\sam-<slug>.vbs`):** Runs `WshShell.Run """<cmd>""", 0, False` so GUI/web tools launch cleanly with zero flashing console window (unless terminal mode is enabled).
 3. **Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\<Name>.lnk`):** Created natively in Rust using `mslnk` pointing to `C:\Windows\System32\wscript.exe //B //Nologo "<vbs_path>"` (or directly to `.cmd` if terminal mode is enabled).
 
 ### macOS (`~/Applications/<Name>.app`)
 1. **Bundle layout (`~/Applications/<Name>.app/Contents/`):** Generates `Info.plist` (`CFBundleExecutable = sam-launcher`, `CFBundlePackageType = APPL`, unique bundle ID `it.rubensrainelli.simple-app-manager.<slug>`).
-2. **Executable (`Contents/MacOS/sam-launcher`, mode `0755`):** Exports the enriched `PATH` (including nvm/fnm/volta/bun/pnpm/Homebrew), writes `<pid_dir>/<slug>.pid`, and `exec`s the command silently—or opens `Terminal.app` via `osascript` when Terminal mode is selected.
+2. **Executable (`Contents/MacOS/sam-launcher`, mode `0755`):** Exports the enriched `PATH` (including nvm/fnm/volta/bun/pnpm/Homebrew), writes `<pid_dir>/<slug>.pid`, and `exec`s the command (or full sequence) silently—or opens `Terminal.app` via `osascript` when Terminal mode is selected.
 3. **Bundle Icon (`Contents/Resources/AppIcon.icns`):** Converts raster icons cleanly via macOS `sips` + `iconutil` so the app shows up cleanly in Finder, Spotlight, and Launchpad.
 
 ---
@@ -56,5 +65,5 @@ When creating or editing a launcher (`create_or_update_launcher`), Simple App Ma
 
 Updates are **strictly opt-in**:
 - **Managed AppImages:** An optional `update_url` field accepts either a direct `.AppImage` URL or a GitHub repository/releases URL (`https://github.com/<owner>/<repo>`). GitHub URLs query `/releases/latest`, select the matching architecture asset (`x86_64` or `aarch64`), download to `.AppImage.part`, set `+x`, and atomically swap over the existing binary with `.bak` rollback protection.
-- **Simple App Manager Self-Update:** `check_self_update()` queries `https://api.github.com/repos/RubensRainelli/simple-app-manager/releases/latest` (auto-checked at startup when `check_self_updates_on_startup` is enabled, or manually via **Settings → Simple App Manager Updates**) and compares SemVer versions (`is_newer_version`). When running from a Linux `.AppImage` (`$APPIMAGE`), the top notification banner and **Settings** card offer one-click **Update Now** (`apply_self_appimage_update`, atomic swap at `$APPIMAGE`) followed by **Restart Now** (`restart_self_appimage`, stripping `APPIMAGE`/`APPDIR`/`OWD`/`ARGV0` mount variables before spawning the new AppImage). Non-AppImage builds show a **View Release** link instead.
+- **Simple App Manager Self-Update (Startup-Only Check):** `check_self_update()` queries `https://api.github.com/repos/RubensRainelli/simple-app-manager/releases/latest` **exclusively once at application startup** when `check_self_updates_on_startup` is enabled (no periodic timers or manual re-check button) and compares SemVer versions (`is_newer_version`). When running from a Linux `.AppImage` (`$APPIMAGE`), the top notification banner and **Settings** card offer one-click **Update Now** (`apply_self_appimage_update`, atomic swap at `$APPIMAGE`) followed by **Restart Now** (`restart_self_appimage`, stripping `APPIMAGE`/`APPDIR`/`OWD`/`ARGV0` mount variables before spawning the new AppImage). Non-AppImage builds show a **View Release** link instead.
 - **JS Runners:** Users select `Default`, `Pinned(version)`, or `@latest` per app; clicking **Update** runs a non-persistent check/refresh without touching user-managed global installs unless requested.
