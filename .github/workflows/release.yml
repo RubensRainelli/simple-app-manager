@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev libgl1-mesa-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked || cargo build --release
+
+      - name: Package Linux archive (with mandatory PEFL license files)
+        run: |
+          mkdir -p dist/simple-app-manager-linux-x86_64
+          cp target/release/simple-app-manager dist/simple-app-manager-linux-x86_64/
+          cp LICENSE LICENSE.it NOTICE.md NOTICE_IT.md README.md dist/simple-app-manager-linux-x86_64/
+          tar -C dist -czf simple-app-manager-linux-x86_64.tar.gz simple-app-manager-linux-x86_64
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-app-manager-linux-x86_64
+          path: simple-app-manager-linux-x86_64.tar.gz
+
+  build-windows:
+    name: Build Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Windows zip (with mandatory PEFL license files)
+        shell: pwsh
+        run: |
+          $stage = "dist/simple-app-manager-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/simple-app-manager.exe" $stage
+          Copy-Item "LICENSE", "LICENSE.it", "NOTICE.md", "NOTICE_IT.md", "README.md" $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath "simple-app-manager-windows-x86_64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-app-manager-windows-x86_64
+          path: simple-app-manager-windows-x86_64.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/simple-app-manager-linux-x86_64.tar.gz
+            artifacts/simple-app-manager-windows-x86_64.zip
+            artifacts/SHA256SUMS.txt

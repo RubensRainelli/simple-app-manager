@@ -1,0 +1,261 @@
+/*
+ * Personal and Educational Free License (PEF License / PEFL)
+ * Version 1.0 - 2026-05-26
+ * Copyright (c) 2026 Rubens Rainelli
+ *
+ * Contact Details:
+ *   Email: rubens@rainelli.it
+ *   GitHub: https://github.com/RubensRainelli/
+ *   Tel: (+39) 342 811 5882
+ *
+ * Personal and educational free use permitted.
+ * Corporate, business or enterprise use prohibited without written authorization and fee.
+ * The full license can be found in the LICENSE file.
+ */
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+
+use crate::models::{AppConfig, ManagedApp};
+
+/// Manages persistent storage of user settings, app catalog, and runtime PID files.
+#[derive(Debug, Clone)]
+pub struct Storage {
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+    pid_dir: PathBuf,
+}
+
+impl Storage {
+    pub fn new() -> Result<Self, String> {
+        let proj = ProjectDirs::from("it", "RubensRainelli", "simple-app-manager")
+            .ok_or_else(|| "Unable to determine system configuration directory".to_string())?;
+
+        let config_dir = proj.config_dir().to_path_buf();
+        let data_dir = proj.data_local_dir().to_path_buf();
+
+        let pid_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|rt| PathBuf::from(rt).join("simple-app-manager").join("pids"))
+            .unwrap_or_else(|| data_dir.join("pids"));
+
+        let storage = Self {
+            config_dir,
+            data_dir,
+            pid_dir,
+        };
+        storage.ensure_dirs()?;
+        Ok(storage)
+    }
+
+    pub fn with_dirs(config_dir: PathBuf, data_dir: PathBuf, pid_dir: PathBuf) -> Self {
+        Self {
+            config_dir,
+            data_dir,
+            pid_dir,
+        }
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn pid_dir(&self) -> &Path {
+        &self.pid_dir
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn apps_path(&self) -> PathBuf {
+        self.data_dir.join("apps.json")
+    }
+
+    pub fn ensure_dirs(&self) -> Result<(), String> {
+        fs::create_dir_all(&self.config_dir).map_err(|e| {
+            format!(
+                "Failed creating config dir {}: {e}",
+                self.config_dir.display()
+            )
+        })?;
+        fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("Failed creating data dir {}: {e}", self.data_dir.display()))?;
+        fs::create_dir_all(&self.pid_dir)
+            .map_err(|e| format!("Failed creating pid dir {}: {e}", self.pid_dir.display()))?;
+        Ok(())
+    }
+
+    pub fn load_config(&self) -> AppConfig {
+        let path = self.config_path();
+        match fs::read_to_string(&path) {
+            Ok(raw) => toml::from_str(&raw).unwrap_or_else(|err| {
+                log::warn!(
+                    "Invalid config.toml at {}: {err}; using defaults",
+                    path.display()
+                );
+                AppConfig::default()
+            }),
+            Err(_) => AppConfig::default(),
+        }
+    }
+
+    pub fn save_config(&self, cfg: &AppConfig) -> Result<(), String> {
+        self.ensure_dirs()?;
+        let body = toml::to_string_pretty(cfg)
+            .map_err(|e| format!("Failed serializing config.toml: {e}"))?;
+        atomic_write(&self.config_path(), body.as_bytes())
+    }
+
+    pub fn load_apps(&self) -> Vec<ManagedApp> {
+        let path = self.apps_path();
+        match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
+                log::warn!(
+                    "Invalid apps.json at {}: {err}; starting fresh",
+                    path.display()
+                );
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn save_apps(&self, apps: &[ManagedApp]) -> Result<(), String> {
+        self.ensure_dirs()?;
+        let body = serde_json::to_string_pretty(apps)
+            .map_err(|e| format!("Failed serializing apps.json: {e}"))?;
+        atomic_write(&self.apps_path(), body.as_bytes())
+    }
+
+    pub fn write_pid_file(&self, slug: &str, pid: u32) -> Result<(), String> {
+        fs::create_dir_all(&self.pid_dir).map_err(|e| format!("Failed creating pid dir: {e}"))?;
+        let path = self.pid_dir.join(format!("{slug}.pid"));
+        atomic_write(&path, format!("{pid}\n").as_bytes())
+    }
+
+    pub fn read_pid_files(&self) -> HashMap<String, u32> {
+        read_pid_files_from_dir(&self.pid_dir)
+    }
+
+    pub fn remove_pid_file(&self, slug: &str) {
+        let path = self.pid_dir.join(format!("{slug}.pid"));
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn read_pid_files_from_dir(pid_dir: &Path) -> HashMap<String, u32> {
+    let mut out = HashMap::new();
+    let Ok(entries) = fs::read_dir(pid_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("pid") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(pid) = content.trim().parse::<u32>() {
+                out.insert(stem.to_string(), pid);
+            }
+        }
+    }
+    out
+}
+
+pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating parent dir {}: {e}", parent.display()))?;
+    }
+    let tmp = dest.with_extension("tmp");
+    fs::write(&tmp, bytes)
+        .map_err(|e| format!("Failed writing temp file {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed committing file {}: {e}", dest.display())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        AppKind, DiscoverySource, JsRunnerKind, LanguagePreference, UpdateConfig, VersionSpec,
+    };
+    use tempfile::TempDir;
+
+    #[test]
+    fn round_trips_config_toml() {
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::with_dirs(
+            dir.path().join("cfg"),
+            dir.path().join("data"),
+            dir.path().join("pids"),
+        );
+
+        let mut cfg = AppConfig {
+            language: LanguagePreference::It,
+            close_to_tray: false,
+            pefl_accepted_at: Some(1_800_000_123),
+            ..Default::default()
+        };
+        cfg.appimage_folders.push(PathBuf::from("/tmp/apps"));
+
+        storage.save_config(&cfg).unwrap();
+        let loaded = storage.load_config();
+        assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn round_trips_apps_json_and_pid_files() {
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::with_dirs(
+            dir.path().join("cfg"),
+            dir.path().join("data"),
+            dir.path().join("pids"),
+        );
+
+        let app = ManagedApp {
+            id: "js:npx:vite".to_string(),
+            name: "Vite".to_string(),
+            description: "Frontend dev server".to_string(),
+            kind: AppKind::JsRunner {
+                runner: JsRunnerKind::Npx,
+                package: "vite".to_string(),
+                version_spec: VersionSpec::Latest,
+                extra_args: vec!["--port".to_string(), "5173".to_string()],
+                binary_name: Some("vite".to_string()),
+                working_dir: None,
+            },
+            launcher: None,
+            icon_path: None,
+            update: UpdateConfig::default(),
+            discovered_source: DiscoverySource::Manual,
+            favorite: true,
+            custom_port: Some(5173),
+            notes: String::new(),
+        };
+
+        storage.save_apps(std::slice::from_ref(&app)).unwrap();
+        let loaded = storage.load_apps();
+        assert_eq!(loaded, vec![app]);
+
+        storage.write_pid_file("vite", 4242).unwrap();
+        let pids = storage.read_pid_files();
+        assert_eq!(pids.get("vite").copied(), Some(4242));
+
+        storage.remove_pid_file("vite");
+        assert!(!storage.read_pid_files().contains_key("vite"));
+    }
+}

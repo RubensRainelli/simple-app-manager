@@ -1,0 +1,22 @@
+name: Feature Request / Nuova Funzionalità
+description: Suggest an improvement or new capability / Suggerisci un miglioramento
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share your idea in **English** or **Italiano**! Remember Simple App Manager targets 100% Rust simplicity with no terminal required.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or goal / Problema o obiettivo
+      description: What would make your workflow easier? / Cosa renderebbe più semplice il tuo flusso?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior / Comportamento proposto
+    validations:
+      required: true

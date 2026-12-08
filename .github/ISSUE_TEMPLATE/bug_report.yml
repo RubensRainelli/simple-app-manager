@@ -1,0 +1,45 @@
+name: Bug Report / Segnalazione Bug
+description: Report a problem or unexpected behavior in Simple App Manager / Segnala un problema
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Feel free to write in **English** or **Italiano**.
+        Grazie per la segnalazione! Puoi scrivere in **Inglese** o in **Italiano**.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System / Sistema Operativo
+      options:
+        - Linux (X11)
+        - Linux (Wayland)
+        - Windows 10 / 11
+    validations:
+      required: true
+  - type: input
+    id: distro_or_version
+    attributes:
+      label: Linux Distro & DE or Windows Version / Distro Linux o Versione Windows
+      placeholder: "e.g. Arch Linux (Noctalia / Hyprland), Ubuntu 24.04 (GNOME), Windows 11 24H2"
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / Cosa è successo?
+      description: Explain clearly what went wrong / Spiega chiaramente cosa non ha funzionato.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / Passaggi per riprodurre
+      placeholder: |
+        1. Open Simple App Manager...
+        2. Click...
+        3. See error...
+  - type: textarea
+    id: app_type
+    attributes:
+      label: App involved (npx / bunx / pnpx / AppImage)
+      placeholder: "e.g. npx @modelcontextprotocol/inspector or Obsidian-1.7.7.AppImage"

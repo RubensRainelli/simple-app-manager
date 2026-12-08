@@ -1,0 +1,1437 @@
+/*
+ * Personal and Educational Free License (PEF License / PEFL)
+ * Version 1.0 - 2026-05-26
+ * Copyright (c) 2026 Rubens Rainelli
+ *
+ * Contact Details:
+ *   Email: rubens@rainelli.it
+ *   GitHub: https://github.com/RubensRainelli/
+ *   Tel: (+39) 342 811 5882
+ *
+ * Personal and educational free use permitted.
+ * Corporate, business or enterprise use prohibited without written authorization and fee.
+ * The full license can be found in the LICENSE file.
+ */
+
+pub mod icons;
+pub mod modals;
+pub mod settings;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2};
+
+use crate::i18n::{
+    app_added_toast, app_launched_toast, app_stopped_toast, filter_label_with_count,
+    format_memory_mb, launcher_removed_toast, launcher_saved_toast, resolve_language,
+    running_on_port, t, update_done_toast, TextKey,
+};
+use crate::launcher::{create_or_update_launcher, remove_launcher, LauncherPaths};
+use crate::license::{current_epoch_secs, is_acceptance_valid};
+use crate::models::{
+    slugify, AppConfig, AppFilter, AppKind, DiscoverySource, Language, LanguagePreference,
+    ManagedApp, RunnerStatus, RunningAppState, UpdateConfig,
+};
+use crate::process_manager::{open_url_in_browser, ProcessManager};
+use crate::scanner::{
+    build_enriched_path, clean_appimage_display_name, default_appimage_folders, scan_all,
+};
+use crate::storage::Storage;
+use crate::tray::{TrayEvent, TrayHandle, TrayRunningItem, TrayStateSnapshot};
+use crate::updater::{download_appimage, refresh_js_app};
+
+use self::icons::{accent_color_for_app, AppIconCache};
+use self::modals::{
+    show_about_license_view, show_add_appimage_view, show_add_js_view, show_launcher_editor_modal,
+    show_pefl_gate, AboutAction, AddAppImageAction, AddAppImageState, AddJsAction, AddJsAppState,
+    LauncherEditorAction, LauncherEditorState, PeflGateAction, PeflGateState,
+};
+use self::settings::{show_settings_view, SettingsAction, SettingsViewState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Apps,
+    AddJs,
+    AddAppImage,
+    Settings,
+    License,
+}
+
+#[derive(Debug, Clone)]
+enum ToastLevel {
+    Info,
+    Error,
+}
+
+struct ToastMessage {
+    text: String,
+    level: ToastLevel,
+    created_at: Instant,
+}
+
+enum BgMessage {
+    ScanCompleted {
+        apps: Vec<ManagedApp>,
+        runners: Vec<RunnerStatus>,
+    },
+    ProcessSnapshot(HashMap<String, RunningAppState>),
+    DownloadProgress {
+        bytes: u64,
+        total: Option<u64>,
+    },
+    AppImageInstallCompleted {
+        result: Result<crate::updater::DownloadResult, String>,
+        display_name: String,
+        update_url: String,
+        create_launcher: bool,
+    },
+    AppImageUpdateCompleted {
+        app_id: String,
+        result: Result<crate::updater::DownloadResult, String>,
+    },
+    JsRefreshCompleted {
+        app_id: String,
+        result: Result<String, String>,
+    },
+}
+
+pub struct SimpleAppManagerApp {
+    storage: Storage,
+    config: AppConfig,
+    lang: Language,
+    pefl_approved: bool,
+    pefl_gate: PeflGateState,
+
+    apps: Vec<ManagedApp>,
+    runners: Vec<RunnerStatus>,
+    running_states: HashMap<String, RunningAppState>,
+    updating_app_ids: HashSet<String>,
+
+    process_manager: Arc<Mutex<ProcessManager>>,
+    launcher_paths: LauncherPaths,
+    icon_cache: AppIconCache,
+
+    active_tab: ActiveTab,
+    filter: AppFilter,
+    search_query: String,
+    scanning: bool,
+    toast: Option<ToastMessage>,
+
+    pending_browser_open: HashMap<String, Instant>,
+
+    tray: Option<TrayHandle>,
+    tray_rx: Receiver<TrayEvent>,
+    tray_fallback_reason: Option<String>,
+    last_tray_snapshot: Option<TrayStateSnapshot>,
+    window_visible: bool,
+    quitting_for_real: bool,
+
+    bg_tx: Sender<BgMessage>,
+    bg_rx: Receiver<BgMessage>,
+
+    launcher_editor: Option<LauncherEditorState>,
+    add_js_state: AddJsAppState,
+    add_appimage_state: AddAppImageState,
+    settings_state: SettingsViewState,
+}
+
+impl SimpleAppManagerApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        storage: Storage,
+        config: AppConfig,
+        tray: Option<TrayHandle>,
+        tray_rx: Receiver<TrayEvent>,
+        tray_fallback_reason: Option<String>,
+    ) -> Self {
+        let lang = resolve_language(config.language);
+        let pefl_approved = is_acceptance_valid(config.pefl_accepted_at, current_epoch_secs());
+        let pefl_gate = PeflGateState::new(lang);
+
+        let apps = storage.load_apps();
+        let launcher_paths = LauncherPaths::system_default(storage.pid_dir().to_path_buf());
+        let process_manager = Arc::new(Mutex::new(ProcessManager::new(
+            storage.pid_dir().to_path_buf(),
+        )));
+
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let default_appimage_dir = default_appimage_folders()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let mut app = Self {
+            storage,
+            config,
+            lang,
+            pefl_approved,
+            pefl_gate,
+            apps,
+            runners: Vec::new(),
+            running_states: HashMap::new(),
+            updating_app_ids: HashSet::new(),
+            process_manager,
+            launcher_paths,
+            icon_cache: AppIconCache::default(),
+            active_tab: ActiveTab::Apps,
+            filter: AppFilter::All,
+            search_query: String::new(),
+            scanning: false,
+            toast: None,
+            pending_browser_open: HashMap::new(),
+            tray,
+            tray_rx,
+            tray_fallback_reason,
+            last_tray_snapshot: None,
+            window_visible: true,
+            quitting_for_real: false,
+            bg_tx,
+            bg_rx,
+            launcher_editor: None,
+            add_js_state: AddJsAppState::default(),
+            add_appimage_state: AddAppImageState::with_default_folder(default_appimage_dir),
+            settings_state: SettingsViewState::default(),
+        };
+
+        app.apply_theme(&cc.egui_ctx);
+        app.start_background_scan(&cc.egui_ctx);
+        app.start_process_poller(&cc.egui_ctx);
+        app.sync_tray();
+        app
+    }
+
+    fn apply_theme(&self, ctx: &egui::Context) {
+        if self.config.theme_dark {
+            ctx.set_visuals(egui::Visuals::dark());
+        } else {
+            ctx.set_visuals(egui::Visuals::light());
+        }
+    }
+
+    fn set_toast(&mut self, text: impl Into<String>, level: ToastLevel) {
+        self.toast = Some(ToastMessage {
+            text: text.into(),
+            level,
+            created_at: Instant::now(),
+        });
+    }
+
+    fn start_background_scan(&mut self, ctx: &egui::Context) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        let cfg = self.config.clone();
+        let existing = self.apps.clone();
+        let paths = self.launcher_paths.clone();
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let (apps, runners) = scan_all(&cfg, &existing, &paths);
+            let _ = tx.send(BgMessage::ScanCompleted { apps, runners });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_process_poller(&self, ctx: &egui::Context) {
+        let pm = Arc::clone(&self.process_manager);
+        let storage = self.storage.clone();
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+        let interval = Duration::from_millis(self.config.poll_interval_ms.max(800));
+
+        thread::spawn(move || loop {
+            let apps = storage.load_apps();
+            let snapshot = if let Ok(mut guard) = pm.lock() {
+                guard.refresh_running_states(&apps)
+            } else {
+                HashMap::new()
+            };
+            if tx.send(BgMessage::ProcessSnapshot(snapshot)).is_err() {
+                break;
+            }
+            ctx_clone.request_repaint();
+            thread::sleep(interval);
+        });
+    }
+
+    fn trigger_immediate_process_refresh(&self, ctx: &egui::Context) {
+        let pm = Arc::clone(&self.process_manager);
+        let apps = self.apps.clone();
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let snapshot = if let Ok(mut guard) = pm.lock() {
+                guard.refresh_running_states(&apps)
+            } else {
+                HashMap::new()
+            };
+            let _ = tx.send(BgMessage::ProcessSnapshot(snapshot));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn save_all_state(&self) {
+        let _ = self.storage.save_config(&self.config);
+        let _ = self.storage.save_apps(&self.apps);
+    }
+
+    fn sync_tray(&mut self) {
+        let mut running_items: Vec<TrayRunningItem> = self
+            .apps
+            .iter()
+            .filter_map(|app| {
+                self.running_states.get(&app.id).map(|st| TrayRunningItem {
+                    id: app.id.clone(),
+                    name: app.name.clone(),
+                    primary_url: st.primary_url.clone(),
+                })
+            })
+            .collect();
+        running_items.sort_by_key(|a| a.name.to_lowercase());
+
+        let snapshot = TrayStateSnapshot {
+            language: self.lang,
+            window_visible: self.window_visible,
+            running_apps: running_items,
+        };
+
+        if self.last_tray_snapshot.as_ref() != Some(&snapshot) {
+            if let Some(tray) = &mut self.tray {
+                tray.update(snapshot.clone());
+            }
+            self.last_tray_snapshot = Some(snapshot);
+        }
+    }
+
+    fn toggle_language_quick(&mut self) {
+        let next = match self.lang {
+            Language::En => LanguagePreference::It,
+            Language::It => LanguagePreference::En,
+        };
+        self.config.language = next;
+        self.lang = resolve_language(next);
+        self.pefl_gate.view_language = self.lang;
+        let _ = self.storage.save_config(&self.config);
+        self.sync_tray();
+    }
+
+    fn launch_app_by_id(&mut self, app_id: &str, ctx: &egui::Context) {
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() else {
+            return;
+        };
+        let enriched = build_enriched_path();
+        let res = if let Ok(mut guard) = self.process_manager.lock() {
+            guard.launch_app(&app, &enriched, &self.runners)
+        } else {
+            Err("Process manager lock unavailable".to_string())
+        };
+
+        match res {
+            Ok(pid) => {
+                self.set_toast(
+                    app_launched_toast(self.lang, &app.name, pid),
+                    ToastLevel::Info,
+                );
+                if self.config.auto_open_browser_on_launch {
+                    self.pending_browser_open
+                        .insert(app.id.clone(), Instant::now());
+                }
+                self.trigger_immediate_process_refresh(ctx);
+            }
+            Err(err) => {
+                self.set_toast(err, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn stop_app_by_id(&mut self, app_id: &str, force: bool, ctx: &egui::Context) {
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() else {
+            return;
+        };
+        let Some(state) = self.running_states.get(app_id).cloned() else {
+            return;
+        };
+
+        let res = if let Ok(mut guard) = self.process_manager.lock() {
+            if force {
+                guard.force_kill_app(&app, &state)
+            } else {
+                guard.stop_app(&app, &state)
+            }
+        } else {
+            Err("Process manager lock unavailable".to_string())
+        };
+
+        match res {
+            Ok(()) => {
+                self.running_states.remove(app_id);
+                self.pending_browser_open.remove(app_id);
+                self.set_toast(app_stopped_toast(self.lang, &app.name), ToastLevel::Info);
+                self.sync_tray();
+                self.trigger_immediate_process_refresh(ctx);
+            }
+            Err(err) => {
+                self.set_toast(err, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn stop_all_running(&mut self, ctx: &egui::Context) {
+        let ids: Vec<String> = self.running_states.keys().cloned().collect();
+        for id in ids {
+            self.stop_app_by_id(&id, false, ctx);
+        }
+    }
+
+    fn trigger_app_update(&mut self, app_id: &str, ctx: &egui::Context) {
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() else {
+            return;
+        };
+        if !self.updating_app_ids.insert(app.id.clone()) {
+            return;
+        }
+
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        match &app.kind {
+            AppKind::AppImage { path, .. } => {
+                let Some(url) = app
+                    .update
+                    .update_url
+                    .clone()
+                    .filter(|u| !u.trim().is_empty())
+                else {
+                    self.updating_app_ids.remove(&app.id);
+                    return;
+                };
+                let existing_path = path.clone();
+                let dest_dir = existing_path
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let id_clone = app.id.clone();
+
+                thread::spawn(move || {
+                    let result =
+                        download_appimage(&url, &dest_dir, Some(&existing_path), |_, _| {});
+                    let _ = tx.send(BgMessage::AppImageUpdateCompleted {
+                        app_id: id_clone,
+                        result,
+                    });
+                    ctx_clone.request_repaint();
+                });
+            }
+            AppKind::JsRunner { .. } => {
+                let runners = self.runners.clone();
+                let enriched = build_enriched_path();
+                let id_clone = app.id.clone();
+                thread::spawn(move || {
+                    let result = refresh_js_app(&app, &enriched, &runners);
+                    let _ = tx.send(BgMessage::JsRefreshCompleted {
+                        app_id: id_clone,
+                        result,
+                    });
+                    ctx_clone.request_repaint();
+                });
+            }
+        }
+    }
+
+    fn start_appimage_download(
+        &mut self,
+        url: String,
+        target_folder: PathBuf,
+        display_name: String,
+        save_update_url: String,
+        create_launcher: bool,
+        ctx: &egui::Context,
+    ) {
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx_clone.clone();
+            let result = download_appimage(&url, &target_folder, None, move |bytes, total| {
+                let _ = tx_prog.send(BgMessage::DownloadProgress { bytes, total });
+                ctx_prog.request_repaint();
+            });
+            let _ = tx.send(BgMessage::AppImageInstallCompleted {
+                result,
+                display_name,
+                update_url: save_update_url,
+                create_launcher,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn drain_background_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BgMessage::ScanCompleted { apps, runners } => {
+                    self.apps = apps;
+                    self.runners = runners;
+                    self.scanning = false;
+                    let _ = self.storage.save_apps(&self.apps);
+                    self.trigger_immediate_process_refresh(ctx);
+                }
+                BgMessage::ProcessSnapshot(snapshot) => {
+                    self.running_states = snapshot;
+
+                    // Auto-open browser once if requested right after launch
+                    let now = Instant::now();
+                    self.pending_browser_open
+                        .retain(|_, t| now.duration_since(*t) <= Duration::from_secs(25));
+                    let mut opened_ids = Vec::new();
+                    for app_id in self.pending_browser_open.keys() {
+                        if let Some(st) = self.running_states.get(app_id) {
+                            if let Some(url) = &st.primary_url {
+                                let _ = open_url_in_browser(url);
+                                opened_ids.push(app_id.clone());
+                            }
+                        }
+                    }
+                    for id in opened_ids {
+                        self.pending_browser_open.remove(&id);
+                    }
+
+                    self.sync_tray();
+                }
+                BgMessage::DownloadProgress { bytes, total } => {
+                    self.add_appimage_state.progress_bytes = bytes;
+                    self.add_appimage_state.progress_total = total;
+                }
+                BgMessage::AppImageInstallCompleted {
+                    result,
+                    display_name,
+                    update_url,
+                    create_launcher,
+                } => {
+                    self.add_appimage_state.downloading = false;
+                    match result {
+                        Ok(dl) => {
+                            let fname = dl
+                                .installed_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("AppImage");
+                            let title = if display_name.is_empty() {
+                                clean_appimage_display_name(fname)
+                            } else {
+                                display_name
+                            };
+                            let mut app = ManagedApp {
+                                id: format!("appimage:{}", slugify(fname)),
+                                name: title.clone(),
+                                description: format!("AppImage ({})", dl.installed_path.display()),
+                                kind: AppKind::AppImage {
+                                    path: dl.installed_path,
+                                    extra_args: Vec::new(),
+                                    working_dir: None,
+                                },
+                                launcher: None,
+                                icon_path: None,
+                                update: UpdateConfig {
+                                    update_url: Some(update_url),
+                                    last_updated: Some(chrono::Utc::now().to_rfc3339()),
+                                    ..UpdateConfig::default()
+                                },
+                                discovered_source: DiscoverySource::Manual,
+                                favorite: false,
+                                custom_port: None,
+                                notes: String::new(),
+                            };
+
+                            if create_launcher {
+                                let enriched = build_enriched_path();
+                                if let Err(e) = create_or_update_launcher(
+                                    &mut app,
+                                    &self.launcher_paths,
+                                    &enriched,
+                                    vec!["Utility".to_string()],
+                                    false,
+                                    None,
+                                ) {
+                                    self.set_toast(e, ToastLevel::Error);
+                                }
+                            }
+
+                            self.apps.retain(|a| a.id != app.id);
+                            self.apps.push(app);
+                            self.save_all_state();
+                            self.add_appimage_state.download_url.clear();
+                            self.add_appimage_state.name.clear();
+                            self.active_tab = ActiveTab::Apps;
+                            self.set_toast(update_done_toast(self.lang, &title), ToastLevel::Info);
+                        }
+                        Err(err) => {
+                            self.add_appimage_state.error = Some(err.clone());
+                            self.set_toast(err, ToastLevel::Error);
+                        }
+                    }
+                }
+                BgMessage::AppImageUpdateCompleted { app_id, result } => {
+                    self.updating_app_ids.remove(&app_id);
+                    match result {
+                        Ok(dl) => {
+                            if let Some(app) = self.apps.iter_mut().find(|a| a.id == app_id) {
+                                app.update.last_updated = Some(chrono::Utc::now().to_rfc3339());
+                                if let AppKind::AppImage { path, .. } = &mut app.kind {
+                                    *path = dl.installed_path;
+                                }
+                                let detail = dl.release_tag.unwrap_or_else(|| app.name.clone());
+                                self.set_toast(
+                                    update_done_toast(self.lang, &detail),
+                                    ToastLevel::Info,
+                                );
+                            }
+                            self.save_all_state();
+                        }
+                        Err(err) => {
+                            self.set_toast(err, ToastLevel::Error);
+                        }
+                    }
+                }
+                BgMessage::JsRefreshCompleted { app_id, result } => {
+                    self.updating_app_ids.remove(&app_id);
+                    match result {
+                        Ok(detail) => {
+                            if let Some(app) = self.apps.iter_mut().find(|a| a.id == app_id) {
+                                app.update.last_checked = Some(chrono::Utc::now().to_rfc3339());
+                            }
+                            self.save_all_state();
+                            self.set_toast(update_done_toast(self.lang, &detail), ToastLevel::Info);
+                        }
+                        Err(err) => {
+                            self.set_toast(err, ToastLevel::Error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_tray_events(&mut self, ctx: &egui::Context) {
+        let events: Vec<TrayEvent> = self.tray_rx.try_iter().collect();
+        for ev in events {
+            match ev {
+                TrayEvent::ShowWindow => {
+                    self.window_visible = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.sync_tray();
+                }
+                TrayEvent::HideWindow => {
+                    self.window_visible = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    self.sync_tray();
+                }
+                TrayEvent::ToggleWindow => {
+                    self.window_visible = !self.window_visible;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.window_visible));
+                    if self.window_visible {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    self.sync_tray();
+                }
+                TrayEvent::Rescan => {
+                    self.start_background_scan(ctx);
+                }
+                TrayEvent::OpenBrowser(url) => {
+                    if let Err(e) = open_url_in_browser(&url) {
+                        self.set_toast(e, ToastLevel::Error);
+                    }
+                }
+                TrayEvent::StopApp(id) => {
+                    self.stop_app_by_id(&id, false, ctx);
+                }
+                TrayEvent::StopAll => {
+                    self.stop_all_running(ctx);
+                }
+                TrayEvent::Quit => {
+                    self.quitting_for_real = true;
+                    if let Some(tray) = &mut self.tray {
+                        tray.shutdown();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn handle_window_close_request(&mut self, ctx: &egui::Context) {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if !close_requested || self.quitting_for_real {
+            return;
+        }
+        if self.config.close_to_tray && self.tray.is_some() && self.pefl_approved {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.window_visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.sync_tray();
+        } else if let Some(tray) = &mut self.tray {
+            tray.shutdown();
+        }
+    }
+
+    fn apply_launcher_editor_save(&mut self) {
+        let Some(editor) = self.launcher_editor.take() else {
+            return;
+        };
+        let Some(idx) = self.apps.iter().position(|a| a.id == editor.app_id) else {
+            return;
+        };
+
+        let mut app = self.apps[idx].clone();
+        if !editor.name.trim().is_empty() {
+            app.name = editor.name.trim().to_string();
+        }
+        app.description = editor.description.trim().to_string();
+        app.custom_port = editor.custom_port_str.trim().parse::<u16>().ok();
+        app.update.update_url =
+            Some(editor.update_url_str.trim().to_string()).filter(|s| !s.is_empty());
+
+        let extra_args = editor.parsed_extra_args();
+        let working_dir = Some(PathBuf::from(editor.working_dir_str.trim()))
+            .filter(|p| !p.as_os_str().is_empty());
+        let version_spec = editor.parsed_version_spec();
+
+        match &mut app.kind {
+            AppKind::JsRunner {
+                extra_args: ea,
+                working_dir: wd,
+                version_spec: vs,
+                ..
+            } => {
+                *ea = extra_args;
+                *wd = working_dir;
+                *vs = version_spec;
+            }
+            AppKind::AppImage {
+                extra_args: ea,
+                working_dir: wd,
+                ..
+            } => {
+                *ea = extra_args;
+                *wd = working_dir;
+            }
+        }
+
+        let custom_icon =
+            Some(PathBuf::from(editor.custom_icon_str.trim())).filter(|p| p.is_file());
+        if custom_icon.is_none() && editor.custom_icon_str.trim().is_empty() {
+            app.icon_path = None;
+        }
+        if let Some(prev) = &app.icon_path {
+            self.icon_cache.invalidate(prev);
+        }
+
+        let enriched = build_enriched_path();
+        let cats = editor.parsed_categories();
+        match create_or_update_launcher(
+            &mut app,
+            &self.launcher_paths,
+            &enriched,
+            cats,
+            editor.terminal,
+            custom_icon.as_deref(),
+        ) {
+            Ok(_) => {
+                let msg = launcher_saved_toast(self.lang, &app.name);
+                self.apps[idx] = app;
+                self.save_all_state();
+                self.set_toast(msg, ToastLevel::Info);
+            }
+            Err(err) => {
+                self.apps[idx] = app;
+                self.save_all_state();
+                self.set_toast(err, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn apply_launcher_editor_remove(&mut self) {
+        let Some(editor) = self.launcher_editor.take() else {
+            return;
+        };
+        let Some(idx) = self.apps.iter().position(|a| a.id == editor.app_id) else {
+            return;
+        };
+        let mut app = self.apps[idx].clone();
+        match remove_launcher(&mut app, &self.launcher_paths) {
+            Ok(()) => {
+                let msg = launcher_removed_toast(self.lang, &app.name);
+                self.apps[idx] = app;
+                self.save_all_state();
+                self.set_toast(msg, ToastLevel::Info);
+            }
+            Err(err) => {
+                self.set_toast(err, ToastLevel::Error);
+            }
+        }
+    }
+
+    fn draw_apps_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let lang = self.lang;
+
+        // Filter counts
+        let total_count = self.apps.len();
+        let with_launcher_count = self.apps.iter().filter(|a| a.has_active_launcher()).count();
+        let without_launcher_count = total_count.saturating_sub(with_launcher_count);
+        let running_count = self
+            .apps
+            .iter()
+            .filter(|a| self.running_states.contains_key(&a.id))
+            .count();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .desired_width(260.0)
+                    .hint_text(t(lang, TextKey::SearchPlaceholder)),
+            );
+            ui.separator();
+
+            for (filter_val, count) in [
+                (AppFilter::All, total_count),
+                (AppFilter::WithLauncher, with_launcher_count),
+                (AppFilter::WithoutLauncher, without_launcher_count),
+                (AppFilter::Running, running_count),
+            ] {
+                let label = filter_label_with_count(lang, filter_val, count);
+                if ui
+                    .selectable_label(self.filter == filter_val, label)
+                    .clicked()
+                {
+                    self.filter = filter_val;
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+
+        if self.scanning {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t(lang, TextKey::ScanningInProgress));
+            });
+            ui.add_space(6.0);
+        }
+
+        if self.apps.is_empty() {
+            egui::Frame::group(ui.style())
+                .inner_margin(Margin::same(24))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.heading(t(lang, TextKey::EmptyAppsTitle));
+                        ui.add_space(6.0);
+                        ui.label(t(lang, TextKey::EmptyAppsHint));
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(t(lang, TextKey::TabAddJs)).clicked() {
+                                self.active_tab = ActiveTab::AddJs;
+                            }
+                            if ui.button(t(lang, TextKey::TabAddAppImage)).clicked() {
+                                self.active_tab = ActiveTab::AddAppImage;
+                            }
+                        });
+                    });
+                });
+            return;
+        }
+
+        let query = self.search_query.trim().to_ascii_lowercase();
+        let filtered_apps: Vec<ManagedApp> = self
+            .apps
+            .iter()
+            .filter(|app| match self.filter {
+                AppFilter::All => true,
+                AppFilter::WithLauncher => app.has_active_launcher(),
+                AppFilter::WithoutLauncher => !app.has_active_launcher(),
+                AppFilter::Running => self.running_states.contains_key(&app.id),
+            })
+            .filter(|app| {
+                if query.is_empty() {
+                    return true;
+                }
+                let extra_str = match &app.kind {
+                    AppKind::JsRunner { package, .. } => package.to_ascii_lowercase(),
+                    AppKind::AppImage { path, .. } => path.to_string_lossy().to_ascii_lowercase(),
+                };
+                app.name.to_ascii_lowercase().contains(&query)
+                    || app.description.to_ascii_lowercase().contains(&query)
+                    || extra_str.contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        if filtered_apps.is_empty() {
+            ui.label(t(lang, TextKey::NoMatchingApps));
+            return;
+        }
+
+        let mut action_launch: Option<String> = None;
+        let mut action_stop: Option<(String, bool)> = None;
+        let mut action_open_url: Option<String> = None;
+        let mut action_edit_launcher: Option<ManagedApp> = None;
+        let mut action_update: Option<String> = None;
+        let mut action_remove_app: Option<String> = None;
+
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for app in &filtered_apps {
+                    let running = self.running_states.get(&app.id);
+                    let is_updating = self.updating_app_ids.contains(&app.id);
+                    let accent = accent_color_for_app(&app.kind);
+                    let stroke_color = if running.is_some() {
+                        Color32::from_rgb(16, 185, 129)
+                    } else {
+                        ui.visuals().widgets.noninteractive.bg_stroke.color
+                    };
+
+                    egui::Frame::group(ui.style())
+                        .stroke(Stroke::new(
+                            if running.is_some() { 1.5_f32 } else { 1.0_f32 },
+                            stroke_color,
+                        ))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                // Icon tile (42x42)
+                                if let Some(tex) = self.icon_cache.get_or_load(ctx, app) {
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(Vec2::splat(42.0))
+                                            .corner_radius(CornerRadius::same(8)),
+                                    );
+                                } else {
+                                    let initials: String = app
+                                        .name
+                                        .split_whitespace()
+                                        .filter_map(|w| w.chars().next())
+                                        .take(2)
+                                        .map(|c| c.to_ascii_uppercase())
+                                        .collect();
+                                    let tile_text = if initials.is_empty() {
+                                        "AP".to_string()
+                                    } else {
+                                        initials
+                                    };
+                                    egui::Frame::new()
+                                        .fill(accent)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::same(0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_size(Vec2::splat(42.0));
+                                            ui.set_max_size(Vec2::splat(42.0));
+                                            ui.centered_and_justified(|ui| {
+                                                ui.label(
+                                                    RichText::new(tile_text)
+                                                        .color(Color32::WHITE)
+                                                        .strong()
+                                                        .size(16.0),
+                                                );
+                                            });
+                                        });
+                                }
+
+                                ui.add_space(6.0);
+
+                                // Main details column
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(&app.name).size(16.0).strong());
+
+                                        draw_pill(ui, app.kind.runner_badge(), accent);
+
+                                        if app.has_active_launcher() {
+                                            draw_pill(
+                                                ui,
+                                                t(lang, TextKey::BadgeHasLauncher),
+                                                Color32::from_rgb(37, 99, 235),
+                                            );
+                                        } else {
+                                            draw_pill(
+                                                ui,
+                                                t(lang, TextKey::BadgeNoLauncher),
+                                                Color32::from_rgb(107, 114, 128),
+                                            );
+                                        }
+
+                                        let source_key = match app.discovered_source {
+                                            DiscoverySource::NpxCache => TextKey::BadgeSourceNpx,
+                                            DiscoverySource::GlobalPackage => {
+                                                TextKey::BadgeSourceGlobal
+                                            }
+                                            DiscoverySource::AppImageFolder => {
+                                                TextKey::BadgeSourceFolder
+                                            }
+                                            DiscoverySource::Manual => TextKey::BadgeSourceManual,
+                                        };
+                                        draw_pill(
+                                            ui,
+                                            t(lang, source_key),
+                                            Color32::from_rgb(75, 85, 99),
+                                        );
+
+                                        if let Some(st) = running {
+                                            draw_pill(
+                                                ui,
+                                                t(lang, TextKey::BadgeRunning),
+                                                Color32::from_rgb(16, 185, 129),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "PID {} • {}: {}",
+                                                    st.root_pid,
+                                                    t(lang, TextKey::MemoryLabel),
+                                                    format_memory_mb(st.memory_bytes)
+                                                ))
+                                                .small(),
+                                            );
+                                            if let Some(port) = st.listening_ports.first() {
+                                                draw_pill(
+                                                    ui,
+                                                    &running_on_port(lang, *port),
+                                                    Color32::from_rgb(14, 116, 144),
+                                                );
+                                            }
+                                        }
+                                    });
+
+                                    if !app.description.is_empty() {
+                                        ui.label(RichText::new(&app.description).small().weak());
+                                    }
+
+                                    let sub_detail = match &app.kind {
+                                        AppKind::JsRunner {
+                                            runner,
+                                            package,
+                                            version_spec,
+                                            ..
+                                        } => {
+                                            format!(
+                                                "{} {}",
+                                                runner.executable_name(),
+                                                version_spec.format_package_arg(package)
+                                            )
+                                        }
+                                        AppKind::AppImage { path, .. } => {
+                                            path.to_string_lossy().into_owned()
+                                        }
+                                    };
+                                    ui.label(RichText::new(sub_detail).small().monospace().weak());
+
+                                    ui.add_space(6.0);
+
+                                    // Action buttons bar
+                                    ui.horizontal_wrapped(|ui| {
+                                        if running.is_none() {
+                                            if ui
+                                                .button(
+                                                    RichText::new(format!(
+                                                        "▶ {}",
+                                                        t(lang, TextKey::BtnLaunch)
+                                                    ))
+                                                    .strong(),
+                                                )
+                                                .clicked()
+                                            {
+                                                action_launch = Some(app.id.clone());
+                                            }
+                                        } else {
+                                            if let Some(st) = running {
+                                                if let Some(url) = &st.primary_url {
+                                                    if ui
+                                                        .button(
+                                                            RichText::new(format!(
+                                                                "🌐 {}",
+                                                                t(lang, TextKey::BtnOpenBrowser)
+                                                            ))
+                                                            .strong(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        action_open_url = Some(url.clone());
+                                                    }
+                                                }
+                                            }
+                                            if ui.button(t(lang, TextKey::BtnStop)).clicked() {
+                                                action_stop = Some((app.id.clone(), false));
+                                            }
+                                            if ui.button(t(lang, TextKey::BtnForceKill)).clicked() {
+                                                action_stop = Some((app.id.clone(), true));
+                                            }
+                                        }
+
+                                        let launcher_btn_text = if app.has_active_launcher() {
+                                            t(lang, TextKey::BtnEditLauncher)
+                                        } else {
+                                            t(lang, TextKey::BtnCreateLauncher)
+                                        };
+                                        if ui.button(launcher_btn_text).clicked() {
+                                            action_edit_launcher = Some(app.clone());
+                                        }
+
+                                        if app.can_update() {
+                                            let upd_label = if is_updating {
+                                                t(lang, TextKey::BtnUpdating)
+                                            } else {
+                                                t(lang, TextKey::BtnUpdate)
+                                            };
+                                            if ui
+                                                .add_enabled(
+                                                    !is_updating,
+                                                    egui::Button::new(upd_label),
+                                                )
+                                                .clicked()
+                                            {
+                                                action_update = Some(app.id.clone());
+                                            }
+                                        }
+
+                                        if app.discovered_source == DiscoverySource::Manual
+                                            && running.is_none()
+                                            && ui
+                                                .small_button(t(lang, TextKey::BtnRemoveApp))
+                                                .clicked()
+                                        {
+                                            action_remove_app = Some(app.id.clone());
+                                        }
+                                    });
+                                });
+                            });
+                        });
+
+                    ui.add_space(8.0);
+                }
+            });
+
+        if let Some(id) = action_launch {
+            self.launch_app_by_id(&id, ctx);
+        }
+        if let Some((id, force)) = action_stop {
+            self.stop_app_by_id(&id, force, ctx);
+        }
+        if let Some(url) = action_open_url {
+            if let Err(e) = open_url_in_browser(&url) {
+                self.set_toast(e, ToastLevel::Error);
+            }
+        }
+        if let Some(app) = action_edit_launcher {
+            self.launcher_editor = Some(LauncherEditorState::from_app(&app));
+        }
+        if let Some(id) = action_update {
+            self.trigger_app_update(&id, ctx);
+        }
+        if let Some(id) = action_remove_app {
+            if let Some(idx) = self.apps.iter().position(|a| a.id == id) {
+                let mut app = self.apps.remove(idx);
+                let _ = remove_launcher(&mut app, &self.launcher_paths);
+                self.save_all_state();
+            }
+        }
+    }
+}
+
+impl eframe::App for SimpleAppManagerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_background_messages(ctx);
+        self.drain_tray_events(ctx);
+        self.handle_window_close_request(ctx);
+
+        // Enforce PEFL Clause 3 foreground startup acceptance BEFORE exposing any app controls
+        if !self.pefl_approved {
+            match show_pefl_gate(ctx, &mut self.pefl_gate) {
+                PeflGateAction::None => {}
+                PeflGateAction::SwitchedLanguage(new_lang) => {
+                    self.lang = new_lang;
+                }
+                PeflGateAction::Accepted { remember_7_days } => {
+                    self.pefl_approved = true;
+                    if remember_7_days {
+                        self.config.pefl_accepted_at = Some(current_epoch_secs());
+                    } else {
+                        self.config.pefl_accepted_at = None;
+                    }
+                    let _ = self.storage.save_config(&self.config);
+                }
+                PeflGateAction::Declined => {
+                    self.quitting_for_real = true;
+                    if let Some(tray) = &mut self.tray {
+                        tray.shutdown();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            return;
+        }
+
+        let lang = self.lang;
+
+        // Top Navigation Bar
+        egui::TopBottomPanel::top("top_nav").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(RichText::new(t(lang, TextKey::AppTitle)).strong());
+                ui.separator();
+
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ActiveTab::Apps,
+                    t(lang, TextKey::TabApps),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ActiveTab::AddJs,
+                    t(lang, TextKey::TabAddJs),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ActiveTab::AddAppImage,
+                    t(lang, TextKey::TabAddAppImage),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ActiveTab::Settings,
+                    t(lang, TextKey::TabSettings),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ActiveTab::License,
+                    t(lang, TextKey::TabLicense),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(t(lang, TextKey::QuickLangToggle)).clicked() {
+                        self.toggle_language_quick();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.scanning,
+                            egui::Button::new(t(lang, TextKey::BtnRescan)),
+                        )
+                        .clicked()
+                    {
+                        self.start_background_scan(ctx);
+                    }
+                });
+            });
+            ui.label(RichText::new(t(lang, TextKey::AppSubtitle)).small().weak());
+            ui.add_space(4.0);
+        });
+
+        // Main Workspace
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Optional fallback notice when System Tray service is missing
+            if self.tray.is_none() && self.active_tab == ActiveTab::Apps {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(t(lang, TextKey::TrayUnavailableNotice))
+                                .color(Color32::from_rgb(217, 119, 6))
+                                .small(),
+                        );
+                    });
+                ui.add_space(6.0);
+            }
+
+            // Toast notification banner
+            let mut dismiss_toast = false;
+            if let Some(toast) = &self.toast {
+                if toast.created_at.elapsed() > Duration::from_secs(9) {
+                    dismiss_toast = true;
+                } else {
+                    let color = match toast.level {
+                        ToastLevel::Info => Color32::from_rgb(16, 185, 129),
+                        ToastLevel::Error => Color32::from_rgb(239, 68, 68),
+                    };
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            color.r(),
+                            color.g(),
+                            color.b(),
+                            22,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, color))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&toast.text).color(color));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            dismiss_toast = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+            if dismiss_toast {
+                self.toast = None;
+            }
+
+            match self.active_tab {
+                ActiveTab::Apps => self.draw_apps_dashboard(ui, ctx),
+                ActiveTab::AddJs => {
+                    match show_add_js_view(ui, lang, &mut self.add_js_state, &self.runners) {
+                        AddJsAction::None => {}
+                        AddJsAction::Create(boxed_app, create_now) => {
+                            let mut app = *boxed_app;
+                            if create_now {
+                                let enriched = build_enriched_path();
+                                if let Err(e) = create_or_update_launcher(
+                                    &mut app,
+                                    &self.launcher_paths,
+                                    &enriched,
+                                    vec!["Utility".to_string()],
+                                    false,
+                                    None,
+                                ) {
+                                    self.set_toast(e, ToastLevel::Error);
+                                }
+                            }
+                            let name = app.name.clone();
+                            self.apps.retain(|a| a.id != app.id);
+                            self.apps.push(app);
+                            self.save_all_state();
+                            self.add_js_state = AddJsAppState::default();
+                            self.active_tab = ActiveTab::Apps;
+                            self.set_toast(app_added_toast(lang, &name), ToastLevel::Info);
+                        }
+                    }
+                }
+                ActiveTab::AddAppImage => {
+                    match show_add_appimage_view(ui, lang, &mut self.add_appimage_state) {
+                        AddAppImageAction::None => {}
+                        AddAppImageAction::RegisterLocal(boxed_app, create_now) => {
+                            let mut app = *boxed_app;
+                            if create_now {
+                                let enriched = build_enriched_path();
+                                if let Err(e) = create_or_update_launcher(
+                                    &mut app,
+                                    &self.launcher_paths,
+                                    &enriched,
+                                    vec!["Utility".to_string()],
+                                    false,
+                                    None,
+                                ) {
+                                    self.set_toast(e, ToastLevel::Error);
+                                }
+                            }
+                            let name = app.name.clone();
+                            self.apps.retain(|a| a.id != app.id);
+                            self.apps.push(app);
+                            self.save_all_state();
+                            self.add_appimage_state.local_path.clear();
+                            self.add_appimage_state.name.clear();
+                            self.add_appimage_state.update_url.clear();
+                            self.active_tab = ActiveTab::Apps;
+                            self.set_toast(app_added_toast(lang, &name), ToastLevel::Info);
+                        }
+                        AddAppImageAction::StartDownload {
+                            url,
+                            target_folder,
+                            display_name,
+                            save_update_url,
+                            create_launcher,
+                        } => {
+                            self.start_appimage_download(
+                                url,
+                                target_folder,
+                                display_name,
+                                save_update_url,
+                                create_launcher,
+                                ctx,
+                            );
+                        }
+                    }
+                }
+                ActiveTab::Settings => {
+                    let act = show_settings_view(
+                        ui,
+                        lang,
+                        &mut self.config,
+                        &self.runners,
+                        self.tray.is_some(),
+                        self.tray_fallback_reason.as_deref(),
+                        &mut self.settings_state,
+                    );
+                    match act {
+                        SettingsAction::None => {}
+                        SettingsAction::ChangedOnly => {
+                            self.lang = resolve_language(self.config.language);
+                            self.pefl_gate.view_language = self.lang;
+                            self.apply_theme(ctx);
+                            let _ = self.storage.save_config(&self.config);
+                            self.sync_tray();
+                        }
+                        SettingsAction::ChangedAndRescan => {
+                            let _ = self.storage.save_config(&self.config);
+                            self.start_background_scan(ctx);
+                        }
+                        SettingsAction::RefreshRunners => {
+                            self.start_background_scan(ctx);
+                        }
+                    }
+                }
+                ActiveTab::License => {
+                    if let AboutAction::ReviewEulaPrompt =
+                        show_about_license_view(ui, lang, self.config.pefl_accepted_at)
+                    {
+                        self.pefl_gate = PeflGateState::new(self.lang);
+                        self.pefl_approved = false;
+                    }
+                }
+            }
+        });
+
+        // Launcher Editor Modal
+        if let Some(editor) = &mut self.launcher_editor {
+            match show_launcher_editor_modal(ctx, lang, editor) {
+                LauncherEditorAction::None => {}
+                LauncherEditorAction::Save => self.apply_launcher_editor_save(),
+                LauncherEditorAction::RemoveLauncher => self.apply_launcher_editor_remove(),
+                LauncherEditorAction::Cancel => {
+                    self.launcher_editor = None;
+                }
+            }
+        }
+    }
+}
+
+fn draw_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            color.r(),
+            color.g(),
+            color.b(),
+            32,
+        ))
+        .stroke(Stroke::new(1.0_f32, color))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).color(color).small().strong());
+        });
+}

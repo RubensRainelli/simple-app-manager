@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: PEFL v1.0 License Questions / Domande sulla Licenza PEFL
+    url: https://github.com/RubensRainelli/pefl-license-spec
+    about: Official Personal and Educational Free License (PEFL) v1.0 specification and licensing inquiries.
+  - name: Documentation / Documentazione
+    url: https://github.com/RubensRainelli/simple-app-manager/tree/main/docs
+    about: Technical & user guides for Simple App Manager.

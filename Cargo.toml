@@ -1,0 +1,45 @@
+[package]
+name = "simple-app-manager"
+version = "0.1.0"
+edition = "2021"
+authors = ["Rubens Rainelli <rubens@rainelli.it>"]
+description = "A simple 100% Rust visual desktop manager to organize, launch, update, and close npx/bunx/pnpx and AppImage apps with one click—no terminal required."
+license = "LicenseRef-PEFL-1.0"
+license-file = "LICENSE"
+repository = "https://github.com/RubensRainelli/simple-app-manager"
+documentation = "https://rubensrainelli.github.io/simple-app-manager/"
+readme = "README.md"
+keywords = ["desktop", "launcher", "appimage", "npx", "egui"]
+categories = ["gui", "os"]
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["image", "svg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "webp"] }
+rfd = "0.18"
+sysinfo = "0.33"
+directories = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip", "json", "native-certs"] }
+open = "5"
+shlex = "1.3"
+walkdir = "2"
+which = "7"
+sys-locale = "0.3"
+log = "0.4"
+env_logger = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = "0.20"
+listeners = "0.6"
+mslnk = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

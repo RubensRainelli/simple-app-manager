@@ -1,0 +1,90 @@
+name: Docs & Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  validate-docs:
+    name: Validate Documentation & Check Pages
+    runs-on: ubuntu-latest
+    outputs:
+      pages_enabled: ${{ steps.check_pages.outputs.enabled }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify required documentation files and links
+        run: |
+          set -euo pipefail
+          for f in \
+            README.md \
+            CONTRIBUTING.md \
+            SECURITY.md \
+            docs/_config.yml \
+            docs/index.md \
+            docs/architecture.md \
+            docs/launchers-and-runners.md \
+            docs/process-and-port-detection.md \
+            docs/i18n-and-ui.md \
+            docs/contributing-and-ci.md; do
+            test -f "$f" || { echo "Missing doc file: $f"; exit 1; }
+          done
+
+          grep -q "https://github.com/RubensRainelli/simple-app-manager" README.md
+          grep -q "https://github.com/RubensRainelli/pefl-license-spec" README.md
+          echo "Documentation structure verified."
+
+      - name: Check whether GitHub Pages is enabled
+        id: check_pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${{ github.repository }}/pages" >/dev/null 2>&1; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-pages:
+    name: Deploy GitHub Pages
+    if: github.ref == 'refs/heads/main' && needs.validate-docs.outputs.pages_enabled == 'true'
+    needs: [validate-docs]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

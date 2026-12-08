@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build, Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev libgl1-mesa-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Cargo check
+        run: cargo check --all-targets
+
+      - name: Cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --all-targets
+
+  pefl-compliance:
+    name: PEFL v1.0 License Compliance
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify PEFL license files, Cargo metadata, and source headers
+        run: |
+          set -euo pipefail
+          for req in LICENSE LICENSE.it NOTICE.md NOTICE_IT.md; do
+            test -f "$req" || { echo "Missing required PEFL file: $req"; exit 1; }
+          done
+
+          grep -q "https://github.com/RubensRainelli/pefl-license-spec" LICENSE
+          grep -q "Rubens Rainelli" LICENSE
+          grep -q 'license = "LicenseRef-PEFL-1.0"' Cargo.toml
+          grep -q 'license-file = "LICENSE"' Cargo.toml
+
+          while IFS= read -r -d '' rsfile; do
+            if ! head -n 15 "$rsfile" | grep -q "Personal and Educational Free License"; then
+              echo "Missing PEFL v1.0 header in $rsfile"
+              exit 1
+            fi
+            if ! head -n 15 "$rsfile" | grep -q "Rubens Rainelli"; then
+              echo "Missing author attribution in $rsfile"
+              exit 1
+            fi
+          done < <(find src -name '*.rs' -print0)
+          echo "All PEFL v1.0 compliance checks passed."

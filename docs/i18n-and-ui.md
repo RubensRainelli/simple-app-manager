@@ -1,0 +1,30 @@
+# Localization & UI / Multilingua e Interfaccia (`src/i18n.rs`, `src/ui/`, `src/tray.rs`)
+
+## 1. Bilingual EN / IT Localization (`src/i18n.rs`)
+
+Every user-facing string across the main window, modals, error banners, PEFL EULA gate, and System Tray menu is driven by the exhaustive `TextKey` enum and `t(lang: Language, key: TextKey) -> &'static str`.
+
+- **Auto-Detection (`LanguagePreference::Auto`):** On startup, `detect_system_language()` queries `sys_locale::get_locale()` (with fallback to `LC_ALL`, `LC_MESSAGES`, and `LANG`). Any Italian locale (`it`, `it_IT`, `it-IT.UTF-8`, `it_CH`) activates **Italiano (`Language::It`)**; all others default to **English (`Language::En`)**.
+- **Instant Live Switching:** Toggling **EN / IT** in the top navigation bar or selecting a language in **Settings** updates the `eframe` UI on the next frame *and* pushes a fresh `TrayStateSnapshot` to the System Tray immediately.
+- **Plain, Non-Technical Copy:** Labels avoid unnecessary terminal jargon (e.g., `"Open in Browser"` / `"Apri nel browser"`, `"In System Menu"` / `"Nel Menu di Sistema"`).
+
+---
+
+## 2. 100% Rust Desktop GUI (`src/ui/`)
+
+- **Renderer:** `eframe` `0.31` with the OpenGL `glow` backend (`x11` + `wayland` features enabled on Linux; Win32 on Windows), ensuring lightweight memory footprint and compatibility across X11 and Wayland compositors (including Arch Linux / Hyprland / Noctalia, GNOME, KDE Plasma, and XFCE).
+- **Native File Pickers:** `rfd` `0.18` using `xdg-portal` + `wayland` on Linux (no mandatory GTK3 linkage) and native Win32 file dialogs on Windows.
+- **Responsive Filtering:** Search across display names, package names, and AppImage paths combined with live-counted filter tabs: **All / Tutti**, **With Launcher / Con Launcher**, **Without Launcher / Senza Launcher**, and **Running / In Esecuzione**.
+
+---
+
+## 3. Cross-Platform System Tray & Graceful Fallback (`src/tray.rs`)
+
+### Linux (`ksni` StatusNotifierItem over D-Bus)
+- Implements `ksni::Tray` using `blocking` + `async-io` features (no Tokio runtime required).
+- Converts generated 32×32 RGBA icon pixels into **ARGB32 big-endian** (`rgba_to_argb_be`) as required by the KDE/Freedesktop StatusNotifierItem D-Bus specification.
+- Exposes localized actions: **Show/Hide Window**, **Rescan Apps**, dynamic **Running Apps** submenu (with **Open in Browser** and **Stop** per running app), **Stop All Running Apps**, and **Quit**.
+- **Graceful Fallback:** If D-Bus or `org.kde.StatusNotifierWatcher` is unavailable (e.g., minimalist window managers or headless tests), `TrayHandle::spawn` logs a warning, returns `(None, rx, Some(reason))`, displays an informational banner, and automatically disables minimize-on-close so closing the window never leaves a hidden unreachable process.
+
+### Windows (`tray-icon`)
+- Spawns a native Win32 notification-area icon and localized context menu, rebuilding the menu cleanly whenever running apps or language settings change and forwarding left-click toggles and menu selections via `mpsc` + `egui::Context::request_repaint()`.

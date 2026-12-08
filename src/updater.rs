@@ -1,0 +1,505 @@
+/*
+ * Personal and Educational Free License (PEF License / PEFL)
+ * Version 1.0 - 2026-05-26
+ * Copyright (c) 2026 Rubens Rainelli
+ *
+ * Contact Details:
+ *   Email: rubens@rainelli.it
+ *   GitHub: https://github.com/RubensRainelli/
+ *   Tel: (+39) 342 811 5882
+ *
+ * Personal and educational free use permitted.
+ * Corporate, business or enterprise use prohibited without written authorization and fee.
+ * The full license can be found in the LICENSE file.
+ */
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::launcher::make_executable;
+use crate::models::{AppKind, JsRunnerKind, ManagedApp, RunnerStatus, VersionSpec};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateSource {
+    DirectAppImage(String),
+    GitHubRepo { owner: String, repo: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GitHubAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubRelease {
+    #[serde(default)]
+    tag_name: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadResult {
+    pub installed_path: PathBuf,
+    pub release_tag: Option<String>,
+    pub bytes_written: u64,
+}
+
+/// Classifies an optional update/download URL as either a direct AppImage link or a GitHub repo/release page.
+pub fn classify_update_url(raw_url: &str) -> Result<UpdateSource, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("Update URL is empty".to_string());
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Update URL must start with http:// or https://".to_string());
+    }
+
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let lower = without_query.to_ascii_lowercase();
+    if lower.ends_with(".appimage") {
+        return Ok(UpdateSource::DirectAppImage(trimmed.to_string()));
+    }
+
+    if let Some(rest) = without_query
+        .strip_prefix("https://github.com/")
+        .or_else(|| without_query.strip_prefix("http://github.com/"))
+    {
+        let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+            return Ok(UpdateSource::GitHubRepo {
+                owner: parts[0].to_string(),
+                repo: repo.to_string(),
+            });
+        }
+    }
+
+    if let Some(rest) = without_query.strip_prefix("https://api.github.com/repos/") {
+        let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            return Ok(UpdateSource::GitHubRepo {
+                owner: parts[0].to_string(),
+                repo: parts[1].to_string(),
+            });
+        }
+    }
+
+    Ok(UpdateSource::DirectAppImage(trimmed.to_string()))
+}
+
+/// Chooses the best `.AppImage` asset for the current CPU architecture from a GitHub Release.
+pub fn select_github_appimage_asset(
+    assets: &[GitHubAsset],
+    target_arch: &str,
+) -> Option<GitHubAsset> {
+    let appimages: Vec<&GitHubAsset> = assets
+        .iter()
+        .filter(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low.ends_with(".appimage")
+                && !low.ends_with(".zsync")
+                && !low.ends_with(".sha256")
+                && !low.ends_with(".sig")
+                && !low.ends_with(".asc")
+        })
+        .collect();
+
+    if appimages.is_empty() {
+        return None;
+    }
+
+    let arch_tokens: &[&str] = match target_arch {
+        "aarch64" => &["aarch64", "arm64"],
+        _ => &["x86_64", "amd64", "x64"],
+    };
+    let other_arch_tokens: &[&str] = match target_arch {
+        "aarch64" => &["x86_64", "amd64", "x64", "i686", "i386"],
+        _ => &["aarch64", "arm64", "armv7"],
+    };
+
+    if let Some(matched) = appimages.iter().find(|a| {
+        let low = a.name.to_ascii_lowercase();
+        arch_tokens.iter().any(|tok| low.contains(tok))
+    }) {
+        return Some((*matched).clone());
+    }
+
+    if let Some(neutral) = appimages.iter().find(|a| {
+        let low = a.name.to_ascii_lowercase();
+        !other_arch_tokens.iter().any(|tok| low.contains(tok))
+    }) {
+        return Some((*neutral).clone());
+    }
+
+    Some(appimages[0].clone())
+}
+
+fn build_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(120))
+        .user_agent("SimpleAppManager/0.1 (https://github.com/RubensRainelli/simple-app-manager)")
+        .build()
+}
+
+/// Resolves a direct download URL and filename (expanding GitHub repository URLs via Releases API).
+pub fn resolve_appimage_download_url(
+    agent: &ureq::Agent,
+    update_url: &str,
+) -> Result<(String, String, Option<String>), String> {
+    match classify_update_url(update_url)? {
+        UpdateSource::DirectAppImage(url) => {
+            let clean = url.split(['?', '#']).next().unwrap_or(&url);
+            let filename = clean
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("downloaded.AppImage");
+            let final_name = if filename.to_ascii_lowercase().ends_with(".appimage") {
+                filename.to_string()
+            } else {
+                format!("{filename}.AppImage")
+            };
+            Ok((url, final_name, None))
+        }
+        UpdateSource::GitHubRepo { owner, repo } => {
+            let api_url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+            let resp = agent
+                .get(&api_url)
+                .set("Accept", "application/vnd.github+json")
+                .call()
+                .map_err(|e| format!("Failed querying GitHub release {api_url}: {e}"))?;
+
+            let release: GitHubRelease = resp
+                .into_json()
+                .map_err(|e| format!("Failed parsing GitHub release JSON: {e}"))?;
+
+            let asset = select_github_appimage_asset(&release.assets, std::env::consts::ARCH)
+                .ok_or_else(|| {
+                    format!(
+                        "No .AppImage asset found in latest release of {owner}/{repo} for arch {}",
+                        std::env::consts::ARCH
+                    )
+                })?;
+
+            Ok((asset.browser_download_url, asset.name, release.tag_name))
+        }
+    }
+}
+
+/// Downloads an AppImage safely to `.part` and atomically replaces `existing_path` (with backup rollback) or installs to `dest_dir`.
+pub fn download_appimage<F>(
+    update_url: &str,
+    dest_dir: &Path,
+    existing_path: Option<&Path>,
+    progress_cb: F,
+) -> Result<DownloadResult, String>
+where
+    F: Fn(u64, Option<u64>),
+{
+    let agent = build_http_agent();
+    let (download_url, filename, release_tag) = resolve_appimage_download_url(&agent, update_url)?;
+
+    let target_path = match existing_path {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => {
+            fs::create_dir_all(dest_dir).map_err(|e| {
+                format!(
+                    "Failed creating destination folder {}: {e}",
+                    dest_dir.display()
+                )
+            })?;
+            dest_dir.join(filename)
+        }
+    };
+
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed creating destination folder {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let part_path = target_path.with_extension("AppImage.part");
+    let resp = agent
+        .get(&download_url)
+        .call()
+        .map_err(|e| format!("Download failed from {download_url}: {e}"))?;
+
+    let total_bytes = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let mut reader = resp.into_reader();
+    let mut out = File::create(&part_path)
+        .map_err(|e| format!("Failed creating temp file {}: {e}", part_path.display()))?;
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            let _ = fs::remove_file(&part_path);
+            format!("Read error during download: {e}")
+        })?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n]).map_err(|e| {
+            let _ = fs::remove_file(&part_path);
+            format!("Write error saving AppImage: {e}")
+        })?;
+        downloaded = downloaded.saturating_add(n as u64);
+        progress_cb(downloaded, total_bytes);
+    }
+    drop(out);
+
+    if downloaded == 0 {
+        let _ = fs::remove_file(&part_path);
+        return Err("Downloaded file was empty".to_string());
+    }
+
+    make_executable(&part_path)?;
+
+    let backup_path = target_path.with_extension("AppImage.bak");
+    let had_existing = target_path.exists();
+    if had_existing {
+        let _ = fs::remove_file(&backup_path);
+        fs::rename(&target_path, &backup_path).map_err(|e| {
+            let _ = fs::remove_file(&part_path);
+            format!("Failed backing up previous AppImage: {e}")
+        })?;
+    }
+
+    if let Err(e) = fs::rename(&part_path, &target_path) {
+        if had_existing {
+            let _ = fs::rename(&backup_path, &target_path);
+        }
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("Failed moving new AppImage into place: {e}"));
+    }
+
+    if had_existing {
+        let _ = fs::remove_file(&backup_path);
+    }
+
+    Ok(DownloadResult {
+        installed_path: target_path,
+        release_tag,
+        bytes_written: downloaded,
+    })
+}
+
+/// Optional manual refresh/update for JS runner apps (only invoked when the user clicks Update).
+pub fn refresh_js_app(
+    app: &ManagedApp,
+    enriched_path: &str,
+    runners: &[RunnerStatus],
+) -> Result<String, String> {
+    let AppKind::JsRunner {
+        runner,
+        package,
+        version_spec,
+        ..
+    } = &app.kind
+    else {
+        return Err("Selected app is not a JS runner application".to_string());
+    };
+
+    let runner_exe = runners
+        .iter()
+        .find(|r| r.kind == *runner && r.available)
+        .and_then(|r| r.executable_path.clone())
+        .unwrap_or_else(|| PathBuf::from(runner.executable_name()));
+
+    let pkg_arg = match version_spec {
+        VersionSpec::Pinned(_) => version_spec.format_package_arg(package),
+        VersionSpec::Default | VersionSpec::Latest => {
+            VersionSpec::Latest.format_package_arg(package)
+        }
+    };
+
+    // Check npm registry or runner cache cleanly without keeping a background daemon open
+    let mut cmd = build_command(&runner_exe);
+    match runner {
+        JsRunnerKind::Npx => {
+            cmd.arg("--yes").arg(&pkg_arg).arg("--version");
+        }
+        JsRunnerKind::Bunx | JsRunnerKind::Pnpx => {
+            cmd.arg(&pkg_arg).arg("--version");
+        }
+    }
+
+    cmd.env("PATH", enriched_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = cmd.output().map_err(|e| {
+        format!(
+            "Failed refreshing {pkg_arg} via {}: {e}",
+            runner.executable_name()
+        )
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if output.status.success() {
+        let info = if stdout.is_empty() {
+            format!("{pkg_arg} cache refreshed")
+        } else {
+            format!("{pkg_arg} ({stdout})")
+        };
+        Ok(info)
+    } else {
+        // Fallback: try `npm view <pkg> version` so users still get a useful non-destructive check
+        if let Ok(npm_path) = which::which_in("npm", Some(enriched_path), ".") {
+            let mut view_cmd = build_command(&npm_path);
+            view_cmd
+                .args([
+                    "view",
+                    crate::models::strip_explicit_version(package),
+                    "version",
+                ])
+                .env("PATH", enriched_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Ok(view_out) = view_cmd.output() {
+                if view_out.status.success() {
+                    let latest = String::from_utf8_lossy(&view_out.stdout).trim().to_string();
+                    if !latest.is_empty() {
+                        return Ok(format!("Latest on npm: {latest}"));
+                    }
+                }
+            }
+        }
+        let reason = if stderr.is_empty() { stdout } else { stderr };
+        Err(format!(
+            "Refresh returned non-zero status for {pkg_arg}: {reason}"
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn build_command(exe: &Path) -> Command {
+    let ext = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "cmd" || ext == "bat" {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(exe);
+        c
+    } else {
+        Command::new(exe)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn build_command(exe: &Path) -> Command {
+    Command::new(exe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_direct_and_github_update_urls() {
+        assert_eq!(
+            classify_update_url("https://example.org/files/Tool-1.0.AppImage").unwrap(),
+            UpdateSource::DirectAppImage("https://example.org/files/Tool-1.0.AppImage".to_string())
+        );
+        assert_eq!(
+            classify_update_url(
+                "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.7.7/Obsidian-1.7.7.AppImage"
+            )
+            .unwrap(),
+            UpdateSource::DirectAppImage(
+                "https://github.com/obsidianmd/obsidian-releases/releases/download/v1.7.7/Obsidian-1.7.7.AppImage"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            classify_update_url("https://github.com/obsidianmd/obsidian-releases").unwrap(),
+            UpdateSource::GitHubRepo {
+                owner: "obsidianmd".to_string(),
+                repo: "obsidian-releases".to_string()
+            }
+        );
+        assert_eq!(
+            classify_update_url("https://github.com/owner/app/releases/latest").unwrap(),
+            UpdateSource::GitHubRepo {
+                owner: "owner".to_string(),
+                repo: "app".to_string()
+            }
+        );
+        assert!(classify_update_url("ftp://example.com/app.AppImage").is_err());
+    }
+
+    #[test]
+    fn selects_architecture_appropriate_github_appimage() {
+        let assets = vec![
+            GitHubAsset {
+                name: "MyApp-1.2.0-x86_64.AppImage.zsync".to_string(),
+                browser_download_url: "https://ex/zsync".to_string(),
+                size: 10,
+            },
+            GitHubAsset {
+                name: "MyApp-1.2.0-arm64.AppImage".to_string(),
+                browser_download_url: "https://ex/arm64".to_string(),
+                size: 100,
+            },
+            GitHubAsset {
+                name: "MyApp-1.2.0-x86_64.AppImage".to_string(),
+                browser_download_url: "https://ex/x86_64".to_string(),
+                size: 120,
+            },
+        ];
+
+        assert_eq!(
+            select_github_appimage_asset(&assets, "x86_64")
+                .unwrap()
+                .name,
+            "MyApp-1.2.0-x86_64.AppImage"
+        );
+        assert_eq!(
+            select_github_appimage_asset(&assets, "aarch64")
+                .unwrap()
+                .name,
+            "MyApp-1.2.0-arm64.AppImage"
+        );
+
+        let generic = vec![GitHubAsset {
+            name: "SingleTool.AppImage".to_string(),
+            browser_download_url: "https://ex/single".to_string(),
+            size: 50,
+        }];
+        assert_eq!(
+            select_github_appimage_asset(&generic, "x86_64")
+                .unwrap()
+                .name,
+            "SingleTool.AppImage"
+        );
+    }
+}

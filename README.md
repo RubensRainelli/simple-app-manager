@@ -1,0 +1,168 @@
+# Simple App Manager
+
+[![CI Build & Tests](https://github.com/RubensRainelli/simple-app-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/RubensRainelli/simple-app-manager/actions/workflows/ci.yml)
+[![Docs & Pages](https://github.com/RubensRainelli/simple-app-manager/actions/workflows/docs.yml/badge.svg)](https://github.com/RubensRainelli/simple-app-manager/actions/workflows/docs.yml)
+[![License: PEFL v1.0](https://raw.githubusercontent.com/RubensRainelli/pefl-license-spec/main/badges/pefl-badge-red.svg)](LICENSE)
+
+> 🌐 **Language / Lingua:** [English](#english) · [Italiano](#italiano)
+
+---
+
+<a id="english"></a>
+
+## 🇬🇧 English
+
+**Simple App Manager** makes it easy to use modern tools and applications that usually require typing commands in a terminal—such as tools launched with `npx`, `bunx`, `pnpx`, or standalone `AppImage` files on Linux—turning them into normal desktop apps you can open, monitor, update (only if you want), and close with a single click.
+
+Built **100% in Rust** (no Electron, no Tauri, no WebView bloat), with an interface and system tray icon that automatically adapt to **English** or **Italian** (and let you switch language anytime).
+
+### ✨ What Can You Do Without Opening a Terminal?
+
+- **Find your apps automatically:** Simple App Manager checks your common `AppImage` folders (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`) and JS tool caches (`npx`, global npm/pnpm/bun packages), even when Node.js is installed through `nvm`, `fnm`, `volta`, `bun`, or `pnpm`.
+- **Add apps to your system menu with an icon:** Create a clean Start Menu shortcut (on Windows, running silently without a flashing black console box) or an application menu launcher with an icon (on Linux X11 & Wayland).
+- **One-click launch & Open in Browser:** When an app starts a local web interface (like `http://localhost:3000` or `http://localhost:5173`), Simple App Manager detects the local port automatically and offers an **Open in Browser** button (or opens it for you automatically).
+- **Control everything from the System Tray:** Use the small icon near your clock to see running apps, open their web UIs in your browser, stop individual apps, or stop everything cleanly. If your desktop environment does not support a tray icon, Simple App Manager continues working normally in fallback mode.
+- **Optional, non-intrusive updates:**
+  - For **AppImages**, you can download an app from a direct link or GitHub Release page, or save an optional update link (`update_url`) to update it with one click whenever *you* decide.
+  - For **JS apps (`npx`, `bunx`, `pnpx`)**, choose whether to keep your cached/pinned version or always run `@latest`, plus an optional manual **Update** button. Nothing is ever updated behind your back.
+
+### 📦 Installation
+
+#### Option 1 — Download a Pre-built App (Recommended for most users)
+
+1. Open the **[Releases page](https://github.com/RubensRainelli/simple-app-manager/releases)** on GitHub.
+2. Download the archive for your computer:
+   - **Linux (x86_64):** `simple-app-manager-linux-x86_64.tar.gz`
+   - **Windows (x86_64):** `simple-app-manager-windows-x86_64.zip`
+3. Extract the folder anywhere (make sure to keep `LICENSE`, `LICENSE.it`, `NOTICE.md`, and `NOTICE_IT.md` alongside the app as required by PEFL).
+4. Double-click `simple-app-manager` (or `simple-app-manager.exe` on Windows).
+
+#### Option 2 — Build from Source (for developers)
+
+```bash
+git clone https://github.com/RubensRainelli/simple-app-manager.git
+cd simple-app-manager
+cargo run --release
+```
+
+### 🧭 Everyday Guide
+
+1. **First Launch (PEFL License Screen):** Simple App Manager displays the **Personal and Educational Free License (PEFL v1.0)** at startup. Check the box to accept (you can optionally remember your acceptance locally for up to 7 days) and click **Accept & Continue**.
+2. **Browse & Filter:** Use the search bar or filter tabs (**All**, **With Launcher**, **Without Launcher**, **Running**).
+3. **Add a JS Tool:** Click **+ Add JS App**, pick `npx` / `bunx` / `pnpx`, enter the package name (for example `@modelcontextprotocol/inspector`), and click **Add App**.
+4. **Add or Download an AppImage:** Click **+ Add AppImage**, choose either a local `.AppImage` file or paste a direct download link / GitHub repository URL.
+5. **Create a System Menu Launcher:** Click **Create Launcher** on any app card to pick a friendly name, custom icon, optional working folder, and optional update link.
+6. **Launch, Open Web UI, or Stop:** Click **Launch**. If it is a web tool, an **Open in Browser** button appears automatically. Use **Stop** (gentle close) or **Force Kill** (immediate close) when you are done.
+
+### ❓ FAQ & Troubleshooting
+
+- **My app does not appear in the tray icon near the clock (Linux Wayland/Hyprland/Noctalia/GNOME):** Make sure a StatusNotifierItem host (e.g. `waybar` tray module, Noctalia tray, or GNOME AppIndicator extension) is active. If none is present, Simple App Manager detects this safely and closes normally when you close the window.
+- **`npx` says "Not found" even though I have Node.js:** Open **Settings** and click **Rescan**. Simple App Manager scans `PATH`, `nvm`, `fnm`, `volta`, `bun`, and `pnpm` automatically.
+- **I clicked Launch for an AppImage on Linux and nothing happened:** Ensure FUSE (`libfuse2` / `fuse3`) is installed on your Linux distribution so AppImages can mount and run.
+- **How do I change language between English and Italian?** Click **EN / IT** in the top-right bar, or open **Settings → Interface & Tray Language**. Both the window and the system tray menu update immediately.
+
+---
+
+## 📄 License & Usage Terms (English)
+
+This project is licensed under the **Personal and Educational Free License (PEF License / PEFL) Version 1.0**.
+
+[![License: PEFL v1.0](https://raw.githubusercontent.com/RubensRainelli/pefl-license-spec/main/badges/pefl-badge-red.svg)](LICENSE)
+
+### Terms at a Glance:
+* **🟢 Personal & Educational Use:** 100% Free. Anyone is allowed to use, copy, modify, and redistribute the Software free of charge for personal, domestic, academic, and non-profit/third-sector usage.
+* **🔴 Corporate, Business & Enterprise Use:** **STRICTLY PROHIBITED** without written authorization and payment of the corresponding usage fee agreed upon with the author. This includes use on corporate-owned machines, servers, or work environments, as well as places of worship and religious organizations.
+
+Please read the full [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md) files (and the official specification at [`pefl-license-spec`](https://github.com/RubensRainelli/pefl-license-spec)) for details.
+
+### Author's Contact Details:
+- **Author:** Rubens Rainelli
+- **Email:** rubens@rainelli.it
+- **GitHub:** [RubensRainelli](https://github.com/RubensRainelli/)
+- **Phone:** (+39) 342 811 5882
+
+---
+
+<a id="italiano"></a>
+
+## 🇮🇹 Italiano
+
+**Simple App Manager** rende semplice l'uso di strumenti e applicazioni moderni che di solito richiedono di scrivere comandi nel terminale — come programmi avviati con `npx`, `bunx`, `pnpx` oppure file `AppImage` su Linux — trasformandoli in normali app desktop che puoi aprire, controllare, aggiornare (solo se lo desideri) e chiudere con un solo clic.
+
+Scritto **100% in Rust** (senza Electron, Tauri o WebView pesanti), con interfaccia e icona nella barra di sistema che si adattano automaticamente in **Italiano** o **Inglese** (con cambio immediato in qualsiasi momento).
+
+### ✨ Cosa Puoi Fare Senza Aprire il Terminale?
+
+- **Rilevamento automatico delle tue app:** Simple App Manager controlla le cartelle classiche degli `AppImage` (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`) e le cache/pacchetti JS (`npx`, pacchetti globali npm/pnpm/bun), trovando anche gli ambienti installati tramite `nvm`, `fnm`, `volta`, `bun` o `pnpm`.
+- **Aggiungi le app al menu di sistema con un'icona:** Crea un collegamento pulito nel Menu Start (su Windows viene avviato in modo silenzioso senza mostrare finestre nere del prompt) oppure un launcher nel menu delle applicazioni Linux (X11 e Wayland) completo di icona.
+- **Avvio con un clic e apertura nel browser:** Se un'app apre un'interfaccia web locale (es. `http://localhost:3000` o `http://localhost:5173`), Simple App Manager rileva automaticamente la porta locale e mostra il pulsante **Apri nel browser** (oppure lo apre subito al posto tuo).
+- **Controlla tutto dall'icona vicino all'orologio (System Tray):** Vedi le app in esecuzione, apri la loro pagina nel browser, arresta una singola app o chiudile tutte. Se il tuo desktop non ha una barra tray attiva, Simple App Manager passa in modalità fallback sicura senza errori.
+- **Aggiornamenti opzionali e mai forzati:**
+  - Per gli **AppImage**, puoi scaricare un'app da un link diretto o da una pagina GitHub Release e salvare un link opzionale (`update_url`) per aggiornarla con un clic solo quando lo decidi tu.
+  - Per le **app JS (`npx`, `bunx`, `pnpx`)**, puoi scegliere tra versione locale/fissata oppure `@latest`, usando il pulsante manuale **Aggiorna** solo quando vuoi.
+
+### 📦 Installazione
+
+#### Opzione 1 — Scarica l'App Pronta (Consigliato)
+
+1. Vai alla pagina **[Releases](https://github.com/RubensRainelli/simple-app-manager/releases)** su GitHub.
+2. Scarica il pacchetto adatto al tuo PC:
+   - **Linux (x86_64):** `simple-app-manager-linux-x86_64.tar.gz`
+   - **Windows (x86_64):** `simple-app-manager-windows-x86_64.zip`
+3. Estrai la cartella dove preferisci (ricorda di mantenere insieme all'eseguibile i file `LICENSE`, `LICENSE.it`, `NOTICE.md` e `NOTICE_IT.md` come previsto dalla licenza PEFL).
+4. Fai doppio clic su `simple-app-manager` (o `simple-app-manager.exe` su Windows).
+
+#### Opzione 2 — Compila dal Codice Sorgente (per sviluppatori)
+
+```bash
+git clone https://github.com/RubensRainelli/simple-app-manager.git
+cd simple-app-manager
+cargo run --release
+```
+
+### 🧭 Guida Rapida Quotidiana
+
+1. **Primo Avvio (Finestra Licenza PEFL):** All'avvio Simple App Manager mostra la licenza **Personal and Educational Free License (PEFL v1.0)**. Spunta la casella per accettare (puoi anche scegliere di ricordare l'accettazione in locale per un massimo di 7 giorni) e premi **Accetta e Continua**.
+2. **Cerca e Filtra:** Usa la barra di ricerca o i filtri (**Tutti**, **Con Launcher**, **Senza Launcher**, **In Esecuzione**).
+3. **Aggiungi un'App JS:** Apri **+ Aggiungi App JS**, scegli `npx` / `bunx` / `pnpx`, scrivi il nome del pacchetto (ad esempio `@modelcontextprotocol/inspector`) e clicca **Aggiungi App**.
+4. **Aggiungi o Scarica un AppImage:** Apri **+ Aggiungi AppImage** per registrare un file `.AppImage` già presente sul PC oppure scaricarlo da un link diretto / repository GitHub.
+5. **Crea il Launcher nel Menu:** Clicca **Crea Launcher** su qualsiasi scheda per scegliere nome, icona personalizzata, eventuale cartella di lavoro e link di aggiornamento opzionale.
+6. **Avvia, Apri nel Browser o Arresta:** Clicca **Avvia**. Se l'app espone un sito locale, apparirà **Apri nel browser**. Usa **Arresta** (chiusura pulita) o **Chiusura forzata** quando vuoi terminarla.
+
+### ❓ Domande Frequenti e Risoluzione Problemi
+
+- **Non vedo l'icona vicino all'orologio su Linux (Wayland/Noctalia/Hyprland/GNOME):** Verifica che sia attivo un servizio StatusNotifierItem (es. modulo tray di `waybar`, tray di Noctalia o estensione AppIndicator su GNOME). Se assente, Simple App Manager funziona comunque in sicurezza e si chiude normalmente alla chiusura della finestra.
+- **`npx` risulta "Non trovato" anche se ho installato Node.js:** Apri **Impostazioni** e premi **Aggiorna lista**. L'app cerca automaticamente in `PATH`, `nvm`, `fnm`, `volta`, `bun` e `pnpm`.
+- **Ho avviato un AppImage su Linux ma non parte:** Controlla che sulla tua distribuzione sia installato FUSE (`libfuse2` o `fuse3`), necessario per eseguire gli AppImage.
+- **Come cambio lingua tra Italiano e Inglese?** Clicca **IT / EN** in alto a destra oppure vai su **Impostazioni → Lingua Interfaccia e Tray**. Sia la finestra sia la System Tray cambiano lingua all'istante.
+
+---
+
+## 📄 Licenza e Termini d'Uso (Italiano)
+
+Questo progetto è distribuito sotto la licenza **Personal and Educational Free License (PEF License / PEFL) Versione 1.0**.
+
+[![Licenza: PEFL v1.0](https://raw.githubusercontent.com/RubensRainelli/pefl-license-spec/main/badges/pefl-badge-red.svg)](LICENSE.it)
+
+### Sintesi dei Termini:
+* **🟢 Uso Privato e Didattico:** Libero e gratuito al 100%. È consentito a chiunque usare, copiare, modificare e ridistribuire il Software gratis per scopi personali, domestici, didattici, accademici e per enti del terzo settore / no-profit.
+* **🔴 Uso Aziendale e Business:** **SEVERAMENTE VIETATO** senza autorizzazione scritta e pagamento della relativa fee concordata con l'autore. Questo include l'uso su macchine aziendali, server, ambienti di lavoro, nonché da parte di enti di culto e organizzazioni religiose.
+
+Si prega di leggere i file completi [`LICENSE`](LICENSE), [`LICENSE.it`](LICENSE.it), [`NOTICE.md`](NOTICE.md) e [`NOTICE_IT.md`](NOTICE_IT.md) (e la specifica ufficiale su [`pefl-license-spec`](https://github.com/RubensRainelli/pefl-license-spec)) per tutti i dettagli.
+
+### Contatti dell'Autore:
+- **Autore:** Rubens Rainelli
+- **Email:** rubens@rainelli.it
+- **GitHub:** [RubensRainelli](https://github.com/RubensRainelli/)
+- **Telefono:** (+39) 342 811 5882
+
+---
+
+## 📚 Technical Documentation / Documentazione Tecnica
+
+- [Documentation Index / Indice Documentazione](docs/index.md)
+- [Architecture (`docs/architecture.md`)](docs/architecture.md)
+- [Launchers & JS Runners (`docs/launchers-and-runners.md`)](docs/launchers-and-runners.md)
+- [Process & Port Detection (`docs/process-and-port-detection.md`)](docs/process-and-port-detection.md)
+- [Localization & UI (`docs/i18n-and-ui.md`)](docs/i18n-and-ui.md)
+- [Contributing & CI/CD (`docs/contributing-and-ci.md`)](docs/contributing-and-ci.md)

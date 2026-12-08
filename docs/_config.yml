@@ -1,0 +1,6 @@
+title: Simple App Manager
+description: 100% Rust desktop manager to organize, launch, update, and stop npx/bunx/pnpx and AppImage apps with one click.
+theme: jekyll-theme-minimal
+markdown: kramdown
+show_downloads: false
+repository: RubensRainelli/simple-app-manager
