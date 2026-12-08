@@ -125,6 +125,7 @@ pub enum DiscoverySource {
     NpxCache,
     GlobalPackage,
     AppImageFolder,
+    SystemLauncher,
     #[default]
     Manual,
 }

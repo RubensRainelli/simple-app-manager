@@ -22,10 +22,18 @@ use directories::{BaseDirs, UserDirs};
 use serde_json::Value;
 use walkdir::WalkDir;
 
-use crate::launcher::{detect_existing_launcher, LauncherPaths};
+#[cfg(not(target_os = "linux"))]
+use crate::launcher::detect_existing_launcher;
+use crate::launcher::LauncherPaths;
+#[cfg(target_os = "linux")]
+use crate::launcher::{
+    discover_apps_from_linux_launchers, launcher_info_from_desktop_entry,
+    match_existing_desktop_entry, parse_desktop_entry_file, scan_existing_linux_launchers,
+    ParsedDesktopEntry, ParsedLauncherTarget,
+};
 use crate::models::{
-    slugify, AppConfig, AppKind, DiscoverySource, JsRunnerKind, ManagedApp, RunnerStatus,
-    UpdateConfig, VersionSpec,
+    slugify, strip_explicit_version, AppConfig, AppKind, DiscoverySource, JsRunnerKind,
+    LauncherInfo, ManagedApp, RunnerStatus, UpdateConfig, VersionSpec,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -704,6 +712,187 @@ pub fn friendly_js_display_name(pkg: &str) -> String {
         .join(" ")
 }
 
+fn is_default_generated_name(app: &ManagedApp) -> bool {
+    match &app.kind {
+        AppKind::JsRunner {
+            package,
+            binary_name,
+            ..
+        } => {
+            app.name == friendly_js_display_name(package)
+                || binary_name.as_deref().is_some_and(|b| {
+                    app.name.eq_ignore_ascii_case(b)
+                        || app.name.eq_ignore_ascii_case(&friendly_js_display_name(b))
+                })
+        }
+        AppKind::AppImage { path, .. } => path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|f| app.name == clean_appimage_display_name(f)),
+    }
+}
+
+fn find_matching_app_index(
+    result: &[ManagedApp],
+    by_id: &HashMap<String, usize>,
+    cand: &ManagedApp,
+) -> Option<usize> {
+    if let Some(&idx) = by_id.get(&cand.id) {
+        return Some(idx);
+    }
+
+    match &cand.kind {
+        AppKind::JsRunner {
+            runner: cand_runner,
+            package: cand_pkg,
+            ..
+        } => {
+            let norm_cand = strip_explicit_version(cand_pkg.trim());
+            if let Some(idx) = result.iter().position(|existing| {
+                matches!(
+                    &existing.kind,
+                    AppKind::JsRunner { runner, package, .. }
+                        if runner == cand_runner
+                            && strip_explicit_version(package.trim()).eq_ignore_ascii_case(norm_cand)
+                )
+            }) {
+                return Some(idx);
+            }
+        }
+        AppKind::AppImage {
+            path: cand_path, ..
+        } => {
+            let cand_canon = fs::canonicalize(cand_path).ok();
+            if let Some(idx) = result.iter().position(|existing| match &existing.kind {
+                AppKind::AppImage { path, .. } => {
+                    path == cand_path
+                        || (cand_canon.is_some() && fs::canonicalize(path).ok() == cand_canon)
+                }
+                _ => false,
+            }) {
+                return Some(idx);
+            }
+        }
+    }
+
+    if let Some(cand_df) = cand.launcher.as_ref().and_then(|l| l.desktop_file.as_ref()) {
+        if let Some(idx) = result.iter().position(|existing| {
+            existing
+                .launcher
+                .as_ref()
+                .and_then(|l| l.desktop_file.as_ref())
+                == Some(cand_df)
+        }) {
+            return Some(idx);
+        }
+    }
+
+    None
+}
+
+fn apply_detected_launcher_info(app: &mut ManagedApp, detected: LauncherInfo) {
+    if app.icon_path.is_none() {
+        if let Some(ic) = &detected.icon_path {
+            app.icon_path = Some(ic.clone());
+        }
+    }
+
+    if let Some(existing_launcher) = &mut app.launcher {
+        existing_launcher.exists = detected.exists;
+        if existing_launcher.desktop_file.is_none() {
+            existing_launcher.desktop_file = detected.desktop_file;
+        }
+        if existing_launcher.wrapper_script.is_none() {
+            existing_launcher.wrapper_script = detected.wrapper_script;
+        }
+        if existing_launcher.windows_lnk.is_none() {
+            existing_launcher.windows_lnk = detected.windows_lnk;
+        }
+        if existing_launcher.macos_app_bundle.is_none() {
+            existing_launcher.macos_app_bundle = detected.macos_app_bundle;
+        }
+        if existing_launcher.icon_path.is_none() {
+            existing_launcher.icon_path = detected.icon_path;
+        }
+    } else {
+        app.launcher = Some(detected);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn adopt_desktop_entry_into_app(
+    app: &mut ManagedApp,
+    entry: &ParsedDesktopEntry,
+    adopt_metadata: bool,
+) {
+    let detected = launcher_info_from_desktop_entry(entry);
+    apply_detected_launcher_info(app, detected);
+
+    if !adopt_metadata {
+        return;
+    }
+
+    if let Some(l) = &mut app.launcher {
+        l.categories = entry.categories.clone();
+        l.terminal = entry.terminal;
+    }
+
+    if !entry.name.trim().is_empty() && is_default_generated_name(app) {
+        app.name = entry.name.clone();
+    }
+    if app.description.is_empty() && !entry.comment.is_empty() {
+        app.description = entry.comment.clone();
+    }
+
+    match (&mut app.kind, &entry.target) {
+        (
+            AppKind::JsRunner {
+                extra_args,
+                version_spec,
+                working_dir,
+                ..
+            },
+            Some(ParsedLauncherTarget::JsRunner {
+                extra_args: e_args,
+                version_spec: e_vs,
+                ..
+            }),
+        ) => {
+            if extra_args.is_empty() && !e_args.is_empty() {
+                *extra_args = e_args.clone();
+            }
+            if *version_spec == VersionSpec::Default && *e_vs != VersionSpec::Default {
+                *version_spec = e_vs.clone();
+            }
+            if working_dir.is_none() {
+                *working_dir = entry.working_dir.clone();
+            }
+        }
+        (
+            AppKind::AppImage {
+                extra_args,
+                working_dir,
+                ..
+            },
+            Some(ParsedLauncherTarget::AppImage {
+                extra_args: e_args, ..
+            }),
+        ) => {
+            if extra_args.is_empty() && !e_args.is_empty() {
+                *extra_args = e_args.clone();
+            }
+            if working_dir.is_none() {
+                *working_dir = entry.working_dir.clone();
+            }
+        }
+        (AppKind::JsRunner { working_dir, .. } | AppKind::AppImage { working_dir, .. }, _) => {
+            if working_dir.is_none() {
+                *working_dir = entry.working_dir.clone();
+            }
+        }
+    }
+}
+
 /// Merges newly discovered apps into the existing saved catalog, preserving user settings.
 pub fn merge_discovered_apps(
     existing: &[ManagedApp],
@@ -726,11 +915,15 @@ pub fn merge_discovered_apps(
         .map(|(i, a)| (a.id.clone(), i))
         .collect();
 
+    #[allow(unused_mut)]
     for mut cand in discovered {
-        if let Some(&idx) = by_id.get(&cand.id) {
+        if let Some(idx) = find_matching_app_index(&result, &by_id, &cand) {
             let existing_app = &mut result[idx];
             if existing_app.description.is_empty() && !cand.description.is_empty() {
                 existing_app.description = cand.description;
+            }
+            if existing_app.icon_path.is_none() && cand.icon_path.is_some() {
+                existing_app.icon_path = cand.icon_path.clone();
             }
             if let (
                 AppKind::AppImage { path: cur_path, .. },
@@ -741,38 +934,106 @@ pub fn merge_discovered_apps(
                     *cur_path = new_path.clone();
                 }
             }
+
+            if !existing_app.has_active_launcher()
+                && cand.launcher.as_ref().is_some_and(|l| l.exists)
+            {
+                let cand_has_name = !cand.name.trim().is_empty();
+                if cand_has_name && is_default_generated_name(existing_app) {
+                    existing_app.name = cand.name;
+                }
+                match (&mut existing_app.kind, &cand.kind) {
+                    (
+                        AppKind::JsRunner {
+                            extra_args,
+                            version_spec,
+                            working_dir,
+                            ..
+                        },
+                        AppKind::JsRunner {
+                            extra_args: c_args,
+                            version_spec: c_vs,
+                            working_dir: c_wd,
+                            ..
+                        },
+                    ) => {
+                        if extra_args.is_empty() && !c_args.is_empty() {
+                            *extra_args = c_args.clone();
+                        }
+                        if *version_spec == VersionSpec::Default && *c_vs != VersionSpec::Default {
+                            *version_spec = c_vs.clone();
+                        }
+                        if working_dir.is_none() && c_wd.is_some() {
+                            *working_dir = c_wd.clone();
+                        }
+                    }
+                    (
+                        AppKind::AppImage {
+                            extra_args,
+                            working_dir,
+                            ..
+                        },
+                        AppKind::AppImage {
+                            extra_args: c_args,
+                            working_dir: c_wd,
+                            ..
+                        },
+                    ) => {
+                        if extra_args.is_empty() && !c_args.is_empty() {
+                            *extra_args = c_args.clone();
+                        }
+                        if working_dir.is_none() && c_wd.is_some() {
+                            *working_dir = c_wd.clone();
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(cand_launcher) = cand.launcher {
+                    apply_detected_launcher_info(existing_app, cand_launcher);
+                }
+            }
         } else {
-            cand.launcher = detect_existing_launcher(&cand, launcher_paths);
+            #[cfg(not(target_os = "linux"))]
+            if cand.launcher.is_none() {
+                cand.launcher = detect_existing_launcher(&cand, launcher_paths);
+            }
             by_id.insert(cand.id.clone(), result.len());
             result.push(cand);
         }
     }
 
     // Refresh launcher existence flags for every entry
-    for app in &mut result {
-        if let Some(detected) = detect_existing_launcher(app, launcher_paths) {
-            if let Some(existing_launcher) = &mut app.launcher {
-                existing_launcher.exists = detected.exists;
-                if existing_launcher.desktop_file.is_none() {
-                    existing_launcher.desktop_file = detected.desktop_file;
+    #[cfg(target_os = "linux")]
+    {
+        let desktop_entries = scan_existing_linux_launchers(launcher_paths);
+        for app in &mut result {
+            let had_active = app.has_active_launcher();
+            if let Some(entry) = match_existing_desktop_entry(app, &desktop_entries, launcher_paths)
+            {
+                adopt_desktop_entry_into_app(app, entry, !had_active);
+            } else if let Some(explicit_df) = app
+                .launcher
+                .as_ref()
+                .and_then(|l| l.desktop_file.clone())
+                .filter(|p| p.is_file())
+            {
+                if let Some(parsed) = parse_desktop_entry_file(&explicit_df, launcher_paths) {
+                    adopt_desktop_entry_into_app(app, &parsed, !had_active);
                 }
-                if existing_launcher.wrapper_script.is_none() {
-                    existing_launcher.wrapper_script = detected.wrapper_script;
-                }
-                if existing_launcher.windows_lnk.is_none() {
-                    existing_launcher.windows_lnk = detected.windows_lnk;
-                }
-                if existing_launcher.macos_app_bundle.is_none() {
-                    existing_launcher.macos_app_bundle = detected.macos_app_bundle;
-                }
-                if existing_launcher.icon_path.is_none() {
-                    existing_launcher.icon_path = detected.icon_path;
-                }
-            } else {
-                app.launcher = Some(detected);
+            } else if let Some(l) = &mut app.launcher {
+                l.exists = false;
             }
-        } else if let Some(l) = &mut app.launcher {
-            l.exists = false;
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        for app in &mut result {
+            if let Some(detected) = detect_existing_launcher(app, launcher_paths) {
+                apply_detected_launcher_info(app, detected);
+            } else if let Some(l) = &mut app.launcher {
+                l.exists = false;
+            }
         }
     }
 
@@ -785,7 +1046,7 @@ pub fn merge_discovered_apps(
     result
 }
 
-/// Performs a full system scan for JS runners, caches, global packages, and AppImage folders.
+/// Performs a full system scan for JS runners, caches, global packages, pre-existing launchers, and AppImage folders.
 pub fn scan_all(
     config: &AppConfig,
     existing_apps: &[ManagedApp],
@@ -793,6 +1054,11 @@ pub fn scan_all(
 ) -> (Vec<ManagedApp>, Vec<RunnerStatus>) {
     let runners = detect_runners();
     let mut discovered = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        discovered.extend(discover_apps_from_linux_launchers(launcher_paths));
+    }
 
     for npx_dir in default_npx_cache_dirs() {
         discovered.extend(scan_npx_cache_dir(&npx_dir));
@@ -972,5 +1238,93 @@ mod tests {
         assert_eq!(merged[0].description, "Next Generation Frontend Tooling");
         assert!(merged[0].favorite);
         assert_eq!(merged[0].custom_port, Some(5173));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn merge_adopts_preexisting_desktop_launcher_for_existing_npx_app() {
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let apps_dir = dir.path().join("apps");
+        let icons_dir = dir.path().join("icons/simple-app-manager");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(dir.path().join("icons")).unwrap();
+
+        let wrapper_path = bin_dir.join("deepseek-harness");
+        fs::write(
+            &wrapper_path,
+            "#!/usr/bin/env bash\nexec npx -y @deepseek-ai/dsh web\n",
+        )
+        .unwrap();
+
+        let icon_path = dir.path().join("icons/deepseek-harness.png");
+        fs::write(&icon_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let desktop_path = apps_dir.join("deepseek-harness.desktop");
+        fs::write(
+            &desktop_path,
+            format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=DeepSeek Harness\n\
+                 Comment=Avvia DeepSeek Harness tramite npx\n\
+                 Exec={}\n\
+                 Icon={}\n\
+                 Terminal=false\n\
+                 Categories=Development;Utility;\n",
+                wrapper_path.display(),
+                icon_path.display()
+            ),
+        )
+        .unwrap();
+
+        let paths = LauncherPaths::with_dirs(
+            bin_dir,
+            apps_dir,
+            icons_dir,
+            dir.path().join("win_start"),
+            dir.path().join("win_wrap"),
+            dir.path().join("mac_apps"),
+            dir.path().join("mac_icons"),
+            dir.path().join("pids"),
+        );
+
+        let existing = vec![ManagedApp {
+            id: "js:npx:@deepseek-ai/dsh".to_string(),
+            name: "Dsh".to_string(),
+            description: String::new(),
+            kind: AppKind::JsRunner {
+                runner: JsRunnerKind::Npx,
+                package: "@deepseek-ai/dsh".to_string(),
+                version_spec: VersionSpec::Default,
+                extra_args: Vec::new(),
+                binary_name: Some("dsh".to_string()),
+                working_dir: None,
+            },
+            launcher: None,
+            icon_path: None,
+            update: UpdateConfig::default(),
+            discovered_source: DiscoverySource::NpxCache,
+            favorite: false,
+            custom_port: None,
+            notes: String::new(),
+        }];
+
+        let discovered_from_launchers = crate::launcher::discover_apps_from_linux_launchers(&paths);
+        let merged = merge_discovered_apps(&existing, discovered_from_launchers, &paths);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "DeepSeek Harness");
+        assert_eq!(merged[0].description, "Avvia DeepSeek Harness tramite npx");
+        assert!(merged[0].has_active_launcher());
+        assert_eq!(merged[0].icon_path.as_deref(), Some(icon_path.as_path()));
+        assert_eq!(
+            merged[0]
+                .launcher
+                .as_ref()
+                .and_then(|l| l.desktop_file.as_deref()),
+            Some(desktop_path.as_path())
+        );
+        assert_eq!(merged[0].kind.extra_args(), &["web".to_string()]);
     }
 }

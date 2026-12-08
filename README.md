@@ -18,8 +18,8 @@ Built **100% in Rust** (no Electron, no Tauri, no WebView bloat), with an interf
 
 ### ✨ What Can You Do Without Opening a Terminal?
 
-- **Find your apps automatically:** Simple App Manager checks your common `AppImage` folders on Linux (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`) and JS tool caches (`npx`, global npm/pnpm/bun packages), even when Node.js is installed through `nvm`, `fnm`, `volta`, `bun`, `pnpm`, or **Homebrew** on macOS.
-- **Add apps to your system menu with an icon:**
+- **Find your apps automatically:** Simple App Manager checks your common `AppImage` folders on Linux (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`), JS tool caches (`npx`, global npm/pnpm/bun packages), and pre-existing Linux `.desktop` launchers (`~/.local/share/applications/` + `~/.local/bin/` wrappers, automatically adopting existing names, icons, and flags), even when Node.js is installed through `nvm`, `fnm`, `volta`, `bun`, `pnpm`, or **Homebrew** on macOS.
+- **Add apps to your system menu with a custom icon:** Choose any `.png`, `.svg`, `.ico`, `.jpg`, or `.webp` icon when adding an app or by clicking the app's icon tile / **Edit Launcher**:
   - **Linux (X11 & Wayland):** desktop launcher + icon + executable wrapper.
   - **Windows:** Start Menu `.lnk` shortcut running silently without a flashing black console box.
   - **macOS (Apple Silicon & Intel):** native `.app` bundle inside `~/Applications/` so your JS tools appear right in Spotlight and Launchpad.
@@ -53,10 +53,10 @@ cargo run --release
 ### 🧭 Everyday Guide
 
 1. **First Launch (PEFL License Screen):** Simple App Manager displays the **Personal and Educational Free License (PEFL v1.0)** at startup. Check the box to accept (you can optionally remember your acceptance locally for up to 7 days) and click **Accept & Continue**.
-2. **Browse & Filter:** Use the search bar or filter tabs (**All**, **With Launcher**, **Without Launcher**, **Running**).
-3. **Add a JS Tool:** Click **+ Add JS App**, pick `npx` / `bunx` / `pnpx`, enter the package name (for example `@modelcontextprotocol/inspector`), and click **Add App**.
-4. **Add or Download an AppImage (Linux):** Click **+ Add AppImage**, choose either a local `.AppImage` file or paste a direct download link / GitHub repository URL.
-5. **Create a System Menu Launcher:** Click **Create Launcher** on any app card to pick a friendly name, custom icon, optional working folder, and optional update link.
+2. **Browse & Filter:** Use the search bar or filter tabs (**All**, **With Launcher**, **Without Launcher**, **Running**). Any manual `.desktop` launchers you already created on Linux are linked automatically.
+3. **Add a JS Tool:** Click **+ Add JS App**, pick `npx` / `bunx` / `pnpx`, enter the package name (for example `@modelcontextprotocol/inspector`), optionally choose a custom icon, and click **Add App**.
+4. **Add or Download an AppImage (Linux):** Click **+ Add AppImage**, choose either a local `.AppImage` file or paste a direct download link / GitHub repository URL (with optional custom icon).
+5. **Customize Icons & Launchers:** Click **Create Launcher** / **Edit Launcher** (or click directly on any app card's icon) to pick a friendly name, custom `.png`/`.svg`/`.ico`/`.jpg`/`.webp` icon with live preview, optional working folder, and optional update link.
 6. **Launch, Open Web UI, or Stop:** Click **Launch**. If it is a web tool, an **Open in Browser** button appears automatically. Use **Stop** (gentle close) or **Force Kill** (immediate close) when you are done.
 
 ### ❓ FAQ & Troubleshooting
@@ -99,8 +99,8 @@ Scritto **100% in Rust** (senza Electron, Tauri o WebView pesanti), con interfac
 
 ### ✨ Cosa Puoi Fare Senza Aprire il Terminale?
 
-- **Rilevamento automatico delle tue app:** Simple App Manager controlla le cartelle classiche degli `AppImage` su Linux (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`) e le cache/pacchetti JS (`npx`, pacchetti globali npm/pnpm/bun), trovando anche gli ambienti installati tramite `nvm`, `fnm`, `volta`, `bun`, `pnpm` oppure **Homebrew** su macOS.
-- **Aggiungi le app al menu di sistema con un'icona:**
+- **Rilevamento automatico delle tue app:** Simple App Manager controlla le cartelle classiche degli `AppImage` su Linux (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`), le cache/pacchetti JS (`npx`, pacchetti globali npm/pnpm/bun) e i launcher `.desktop` già creati su Linux (`~/.local/share/applications/` + wrapper in `~/.local/bin/`, adottando automaticamente nomi, icone e argomenti), trovando anche gli ambienti installati tramite `nvm`, `fnm`, `volta`, `bun`, `pnpm` oppure **Homebrew** su macOS.
+- **Aggiungi le app al menu di sistema con un'icona personalizzata:** Scegli qualsiasi icona `.png`, `.svg`, `.ico`, `.jpg` o `.webp` già in fase di aggiunta oppure cliccando sull'icona dell'app / su **Modifica Launcher**:
   - **Linux (X11 e Wayland):** launcher `.desktop` + icona + script wrapper.
   - **Windows:** collegamento `.lnk` nel Menu Start avviato in modo silenzioso senza finestre nere del prompt.
   - **macOS (Apple Silicon & Intel):** pacchetto nativo `.app` in `~/Applications/` così le app JS compaiono in Spotlight e Launchpad.
@@ -134,10 +134,10 @@ cargo run --release
 ### 🧭 Guida Rapida Quotidiana
 
 1. **Primo Avvio (Finestra Licenza PEFL):** All'avvio Simple App Manager mostra la licenza **Personal and Educational Free License (PEFL v1.0)**. Spunta la casella per accettare (puoi anche scegliere di ricordare l'accettazione in locale per un massimo di 7 giorni) e premi **Accetta e Continua**.
-2. **Cerca e Filtra:** Usa la barra di ricerca o i filtri (**Tutti**, **Con Launcher**, **Senza Launcher**, **In Esecuzione**).
-3. **Aggiungi un'App JS:** Apri **+ Aggiungi App JS**, scegli `npx` / `bunx` / `pnpx`, scrivi il nome del pacchetto (ad esempio `@modelcontextprotocol/inspector`) e clicca **Aggiungi App**.
-4. **Aggiungi o Scarica un AppImage (Linux):** Apri **+ Aggiungi AppImage** per registrare un file `.AppImage` già presente sul PC oppure scaricarlo da un link diretto / repository GitHub.
-5. **Crea il Launcher nel Menu:** Clicca **Crea Launcher** su qualsiasi scheda per scegliere nome, icona personalizzata, eventuale cartella di lavoro e link di aggiornamento opzionale.
+2. **Cerca e Filtra:** Usa la barra di ricerca o i filtri (**Tutti**, **Con Launcher**, **Senza Launcher**, **In Esecuzione**). I launcher `.desktop` manuali già presenti su Linux vengono collegati automaticamente.
+3. **Aggiungi un'App JS:** Apri **+ Aggiungi App JS**, scegli `npx` / `bunx` / `pnpx`, scrivi il nome del pacchetto (ad esempio `@modelcontextprotocol/inspector`), seleziona se vuoi un'icona personalizzata e clicca **Aggiungi App**.
+4. **Aggiungi o Scarica un AppImage (Linux):** Apri **+ Aggiungi AppImage** per registrare un file `.AppImage` già presente sul PC oppure scaricarlo da un link diretto / repository GitHub (anche con icona personalizzata).
+5. **Personalizza Icone e Launcher:** Clicca **Crea Launcher** / **Modifica Launcher** su qualsiasi scheda (oppure clicca direttamente sull'icona della card) per scegliere nome, icona `.png`/`.svg`/`.ico`/`.jpg`/`.webp` con anteprima dal vivo, cartella di lavoro e link di aggiornamento opzionale.
 6. **Avvia, Apri nel Browser o Arresta:** Clicca **Avvia**. Se l'app espone un sito locale, apparirà **Apri nel browser**. Usa **Arresta** (chiusura pulita) o **Chiusura forzata** quando vuoi terminarla.
 
 ### ❓ Domande Frequenti e Risoluzione Problemi

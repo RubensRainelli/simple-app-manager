@@ -15,8 +15,9 @@
 
 use std::path::PathBuf;
 
-use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke};
+use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2};
 
+use super::icons::AppIconCache;
 use crate::i18n::{pefl_valid_days_notice, t, TextKey};
 use crate::license::{
     current_epoch_secs, days_remaining, full_license_text, PEFL_SPEC_URL, PROJECT_REPO_URL,
@@ -26,6 +27,48 @@ use crate::models::{
     UpdateConfig, VersionSpec,
 };
 use crate::scanner::friendly_js_display_name;
+
+fn draw_icon_picker_row(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    lang: Language,
+    icon_str: &mut String,
+    icon_cache: &mut AppIconCache,
+    input_width: f32,
+) {
+    ui.label(t(lang, TextKey::FieldCustomIcon));
+    ui.horizontal(|ui| {
+        let trimmed = icon_str.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if let Some(tex) = icon_cache.get_or_load_path(ctx, &path) {
+                ui.add(
+                    egui::Image::new(tex)
+                        .fit_to_exact_size(Vec2::splat(36.0))
+                        .corner_radius(CornerRadius::same(6)),
+                );
+            }
+        }
+        ui.add(egui::TextEdit::singleline(icon_str).desired_width(input_width));
+        if ui.button(t(lang, TextKey::BtnBrowse)).clicked() {
+            if let Some(file) = rfd::FileDialog::new()
+                .add_filter(
+                    "Icons",
+                    &[
+                        "png", "svg", "ico", "jpg", "jpeg", "webp", "PNG", "SVG", "ICO", "JPG",
+                        "JPEG", "WEBP",
+                    ],
+                )
+                .pick_file()
+            {
+                *icon_str = file.to_string_lossy().into_owned();
+            }
+        }
+        if ui.button(t(lang, TextKey::BtnClear)).clicked() {
+            icon_str.clear();
+        }
+    });
+}
 
 /// State for the PEFL Clause 3 foreground startup EULA check.
 pub struct PeflGateState {
@@ -303,6 +346,7 @@ pub fn show_launcher_editor_modal(
     ctx: &egui::Context,
     lang: Language,
     state: &mut LauncherEditorState,
+    icon_cache: &mut AppIconCache,
 ) -> LauncherEditorAction {
     let mut action = LauncherEditorAction::None;
     let title = if state.is_edit {
@@ -348,21 +392,7 @@ pub fn show_launcher_editor_modal(
                 });
 
                 ui.add_space(6.0);
-                ui.label(t(lang, TextKey::FieldCustomIcon));
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut state.custom_icon_str);
-                    if ui.button(t(lang, TextKey::BtnBrowse)).clicked() {
-                        if let Some(file) = rfd::FileDialog::new()
-                            .add_filter("Icons", &["png", "svg", "ico", "jpg", "webp"])
-                            .pick_file()
-                        {
-                            state.custom_icon_str = file.to_string_lossy().into_owned();
-                        }
-                    }
-                    if ui.button(t(lang, TextKey::BtnClear)).clicked() {
-                        state.custom_icon_str.clear();
-                    }
-                });
+                draw_icon_picker_row(ui, ctx, lang, &mut state.custom_icon_str, icon_cache, 280.0);
 
                 ui.add_space(6.0);
                 ui.label(t(lang, TextKey::FieldCustomPort));
@@ -455,6 +485,7 @@ pub struct AddJsAppState {
     pub version_mode_idx: usize,
     pub pinned_version: String,
     pub extra_args: String,
+    pub custom_icon: String,
     pub create_launcher_now: bool,
     pub error: Option<String>,
 }
@@ -469,6 +500,7 @@ impl Default for AddJsAppState {
             version_mode_idx: 0,
             pinned_version: String::new(),
             extra_args: String::new(),
+            custom_icon: String::new(),
             create_launcher_now: true,
             error: None,
         }
@@ -482,9 +514,11 @@ pub enum AddJsAction {
 
 pub fn show_add_js_view(
     ui: &mut egui::Ui,
+    ctx: &egui::Context,
     lang: Language,
     state: &mut AddJsAppState,
     runners: &[RunnerStatus],
+    icon_cache: &mut AppIconCache,
 ) -> AddJsAction {
     let mut action = AddJsAction::None;
 
@@ -584,6 +618,9 @@ pub fn show_add_js_view(
     ui.label(t(lang, TextKey::FieldExtraArgs));
     ui.add(egui::TextEdit::singleline(&mut state.extra_args).desired_width(440.0));
 
+    ui.add_space(6.0);
+    draw_icon_picker_row(ui, ctx, lang, &mut state.custom_icon, icon_cache, 310.0);
+
     ui.add_space(8.0);
     ui.checkbox(
         &mut state.create_launcher_now,
@@ -621,6 +658,7 @@ pub fn show_add_js_view(
                     .map(String::from)
                     .collect()
             });
+            let icon_path = Some(PathBuf::from(state.custom_icon.trim())).filter(|p| p.is_file());
 
             let app = ManagedApp {
                 id: format!("js:{}:{pkg}", state.runner.executable_name()),
@@ -635,7 +673,7 @@ pub fn show_add_js_view(
                     working_dir: None,
                 },
                 launcher: None,
-                icon_path: None,
+                icon_path,
                 update: UpdateConfig::default(),
                 discovered_source: DiscoverySource::Manual,
                 favorite: false,
@@ -658,6 +696,7 @@ pub struct AddAppImageState {
     pub target_folder: String,
     pub name: String,
     pub update_url: String,
+    pub custom_icon: String,
     pub create_launcher_now: bool,
     pub downloading: bool,
     pub progress_bytes: u64,
@@ -674,6 +713,7 @@ impl AddAppImageState {
             target_folder: default_folder.to_string_lossy().into_owned(),
             name: String::new(),
             update_url: String::new(),
+            custom_icon: String::new(),
             create_launcher_now: true,
             downloading: false,
             progress_bytes: 0,
@@ -691,14 +731,17 @@ pub enum AddAppImageAction {
         target_folder: PathBuf,
         display_name: String,
         save_update_url: String,
+        custom_icon: Option<PathBuf>,
         create_launcher: bool,
     },
 }
 
 pub fn show_add_appimage_view(
     ui: &mut egui::Ui,
+    ctx: &egui::Context,
     lang: Language,
     state: &mut AddAppImageState,
+    icon_cache: &mut AppIconCache,
 ) -> AddAppImageAction {
     let mut action = AddAppImageAction::None;
 
@@ -767,6 +810,9 @@ pub fn show_add_appimage_view(
                 .hint_text(t(lang, TextKey::FieldUpdateUrlHint)),
         );
 
+        ui.add_space(6.0);
+        draw_icon_picker_row(ui, ctx, lang, &mut state.custom_icon, icon_cache, 310.0);
+
         ui.add_space(8.0);
         ui.checkbox(
             &mut state.create_launcher_now,
@@ -795,6 +841,8 @@ pub fn show_add_appimage_view(
                 };
                 let update_url =
                     Some(state.update_url.trim().to_string()).filter(|s| !s.is_empty());
+                let icon_path =
+                    Some(PathBuf::from(state.custom_icon.trim())).filter(|p| p.is_file());
 
                 let app = ManagedApp {
                     id: format!("appimage:{}", slugify(fname)),
@@ -806,7 +854,7 @@ pub fn show_add_appimage_view(
                         working_dir: None,
                     },
                     launcher: None,
-                    icon_path: None,
+                    icon_path,
                     update: UpdateConfig {
                         update_url,
                         ..UpdateConfig::default()
@@ -842,6 +890,9 @@ pub fn show_add_appimage_view(
         ui.add_space(6.0);
         ui.label(t(lang, TextKey::FieldDisplayName));
         ui.add(egui::TextEdit::singleline(&mut state.name).desired_width(400.0));
+
+        ui.add_space(6.0);
+        draw_icon_picker_row(ui, ctx, lang, &mut state.custom_icon, icon_cache, 310.0);
 
         ui.add_space(8.0);
         ui.checkbox(
@@ -879,6 +930,8 @@ pub fn show_add_appimage_view(
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 state.error = Some(t(lang, TextKey::ErrUrlRequired).to_string());
             } else {
+                let custom_icon =
+                    Some(PathBuf::from(state.custom_icon.trim())).filter(|p| p.is_file());
                 state.error = None;
                 state.downloading = true;
                 state.progress_bytes = 0;
@@ -888,6 +941,7 @@ pub fn show_add_appimage_view(
                     target_folder: PathBuf::from(state.target_folder.trim()),
                     display_name: state.name.trim().to_string(),
                     save_update_url: url,
+                    custom_icon,
                     create_launcher: state.create_launcher_now,
                 };
             }

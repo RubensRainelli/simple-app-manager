@@ -328,25 +328,60 @@ pub fn collect_descendant_pids(root: u32, parent_to_children: &HashMap<u32, Vec<
     order
 }
 
+/// Matches exact command token or basename with optional JS/Windows runner extensions.
+pub fn cmd_arg_matches_binary(arg: &str, bin: &str) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() || bin.is_empty() {
+        return false;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if basename == bin {
+        return true;
+    }
+    for ext in [".js", ".mjs", ".cjs", ".cmd", ".exe"] {
+        if basename.len() > ext.len() {
+            let split = basename.len() - ext.len();
+            if basename[split..].eq_ignore_ascii_case(ext) && &basename[..split] == bin {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn find_heuristic_root_pid(
     app: &ManagedApp,
     procs: &HashMap<Pid, sysinfo::Process>,
 ) -> Option<u32> {
     let mut candidates: Vec<(u32, u64)> = Vec::new();
+    let wrapper_script = app
+        .launcher
+        .as_ref()
+        .and_then(|l| l.wrapper_script.as_ref());
 
     for (pid, proc_info) in procs {
-        let cmd_joined = proc_info
+        let cmd_args: Vec<String> = proc_info
             .cmd()
             .iter()
-            .map(|s| s.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let cmd_joined = cmd_args.join(" ");
         let exe_str = proc_info
             .exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let matches = match &app.kind {
+        let wrapper_match = wrapper_script.is_some_and(|ws| {
+            let ws_str = ws.to_string_lossy();
+            let ws_name = ws.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            (!ws_str.is_empty() && exe_str == ws_str.as_ref())
+                || cmd_args.iter().any(|arg| {
+                    arg == ws_str.as_ref()
+                        || (!ws_name.is_empty() && cmd_arg_matches_binary(arg, ws_name))
+                })
+        });
+
+        let kind_match = match &app.kind {
             AppKind::AppImage { path, .. } => {
                 let full = path.to_string_lossy();
                 let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -362,15 +397,18 @@ fn find_heuristic_root_pid(
             } => {
                 let runner_name = runner.executable_name();
                 let has_pkg = cmd_joined.contains(package.as_str());
-                let has_runner = cmd_joined.contains(runner_name);
-                let has_bin = binary_name
-                    .as_ref()
-                    .is_some_and(|b| !b.is_empty() && cmd_joined.contains(b.as_str()));
+                let has_runner = cmd_args
+                    .iter()
+                    .any(|arg| cmd_arg_matches_binary(arg, runner_name))
+                    || cmd_joined.contains(runner_name);
+                let has_bin = binary_name.as_ref().is_some_and(|b| {
+                    !b.is_empty() && cmd_args.iter().any(|arg| cmd_arg_matches_binary(arg, b))
+                });
                 (has_runner && has_pkg) || (has_pkg && cmd_joined.contains("node")) || has_bin
             }
         };
 
-        if matches {
+        if wrapper_match || kind_match {
             candidates.push((pid.as_u32(), proc_info.start_time()));
         }
     }
@@ -549,5 +587,17 @@ mod tests {
         tree.insert(201, vec![301]);
         let pids = collect_descendant_pids(100, &tree);
         assert_eq!(pids, vec![100, 101, 102, 201, 301]);
+    }
+
+    #[test]
+    fn binary_name_matching_avoids_substring_false_positives() {
+        assert!(cmd_arg_matches_binary(
+            "/home/u/.npm/_npx/1/node_modules/.bin/dsh",
+            "dsh"
+        ));
+        assert!(cmd_arg_matches_binary("dsh", "dsh"));
+        assert!(cmd_arg_matches_binary(r"C:\Users\u\dsh.CMD", "dsh"));
+        assert!(!cmd_arg_matches_binary("/usr/sbin/sshd", "dsh"));
+        assert!(!cmd_arg_matches_binary("--model=dsh-pro", "dsh"));
     }
 }

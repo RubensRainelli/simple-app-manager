@@ -12,8 +12,8 @@ Every user-facing string across the main window, modals, error banners, PEFL EUL
 
 ## 2. 100% Rust Desktop GUI (`src/ui/`)
 
-- **Renderer:** `eframe` `0.31` with the OpenGL `glow` backend (`x11` + `wayland` features enabled on Linux; Win32 on Windows), ensuring lightweight memory footprint and compatibility across X11 and Wayland compositors (including Arch Linux / Hyprland / Noctalia, GNOME, KDE Plasma, and XFCE).
-- **Native File Pickers:** `rfd` `0.18` using `xdg-portal` + `wayland` on Linux (no mandatory GTK3 linkage) and native Win32 file dialogs on Windows.
+- **Renderer:** `eframe` `0.31` with the OpenGL `glow` backend (`x11` + `wayland` features enabled on Linux; Win32 on Windows; Cocoa/Metal via `objc2` on macOS), ensuring lightweight memory footprint and compatibility across desktop compositors (including Arch Linux / Hyprland / Noctalia, GNOME, KDE Plasma, and XFCE).
+- **Native File Pickers & Custom Icons:** `rfd` `0.18` (`xdg-portal` + `wayland` on Linux, native Win32/macOS dialogs) powers custom icon pickers with live raster (`.png`, `.jpg`, `.ico`, `.webp`) and vector (`.svg` via `egui_extras::image::load_svg_bytes_with_size`) thumbnail previews inside **+ Add JS App**, **+ Add AppImage**, and the **Launcher Editor** (also accessible directly by clicking any app card's icon tile).
 - **Responsive Filtering:** Search across display names, package names, and AppImage paths combined with live-counted filter tabs: **All / Tutti**, **With Launcher / Con Launcher**, **Without Launcher / Senza Launcher**, and **Running / In Esecuzione**.
 
 ---

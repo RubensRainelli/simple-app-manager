@@ -17,6 +17,7 @@ These directories are merged into an enriched `PATH` string (`build_enriched_pat
 ### `package.json` & Cache Scanning
 - **`_npx` cache (`scan_npx_cache_dir`):** Inspects `$NPM_CONFIG_CACHE/_npx/*`, `~/.npm/_npx/*`, and platform cache directories, reading `dependencies` keys in each hash folder's `package.json` and resolving metadata/binaries from `node_modules/<pkg>/package.json`.
 - **Global JS packages (`scan_global_js_dir`):** Scans global `node_modules` (including `@scope/package` directories) and keeps packages exposing a `"bin"` string or object.
+- **Pre-existing Linux launchers (`discover_apps_from_linux_launchers`):** Scans `~/.local/share/applications/*.desktop` entries and referenced POSIX wrappers in `~/.local/bin/*`, adopting manually created `npx`/`bunx`/`pnpx` or `.AppImage` launchers alongside their custom icons, comments, working directories, and extra arguments without creating duplicates.
 - **AppImage folders (`scan_appimage_folders`, default on Linux):** Walks `~/Applications`, `~/AppImages`, `~/.local/bin`, `~/Downloads`, and user-configured folders up to depth 2, matching `.AppImage`/`.appimage` files and normalizing display titles (`clean_appimage_display_name`).
 
 ---
@@ -24,16 +25,16 @@ These directories are merged into an enriched `PATH` string (`build_enriched_pat
 ## 2. Cross-Platform System Launchers (`src/launcher.rs`)
 
 ### Linux (`X11` & `Wayland`)
-When creating a launcher with slug `<slug>`:
+When creating or editing a launcher (`create_or_update_launcher`), Simple App Manager preserves pre-existing adopted `.desktop` / wrapper file paths in-place when available (so manual launchers aren't duplicated as `sam-*`), or generates a new pair under slug `<slug>`:
 1. **Icon preparation (`~/.local/share/icons/simple-app-manager/sam-<slug>.<ext>`):**
-   - Copies a user-selected icon if provided; otherwise
+   - Copies a user-selected icon (`.png`, `.svg`, `.ico`, `.jpg`, `.webp`, skipping self-overwrite when editing in-place) if provided; otherwise
    - Safely runs `<appimage> --appimage-extract .DirIcon` inside a temporary directory with a 4-second timeout and resolves `.DirIcon` symlinks; otherwise
    - Generates a crisp 256×256 SVG monogram fallback icon.
-2. **POSIX wrapper (`~/.local/bin/sam-<slug>`, mode `0755`):**
+2. **POSIX wrapper (`~/.local/bin/sam-<slug>`, mode `0755`, or adopted wrapper path):**
    - Exports the enriched `PATH` (so version managers always resolve even from GNOME/KDE/Noctalia/Rofi/Wofi).
    - Writes `echo $$ > "<pid_dir>/<slug>.pid"` immediately before `exec`.
    - Applies optional working directory (`cd`) and POSIX shell-quoted arguments, passing `"$@"` through to the AppImage or JS runner (`npx --yes`, `bunx`, or `pnpx`).
-3. **Desktop entry (`~/.local/share/applications/sam-<slug>.desktop`):**
+3. **Desktop entry (`~/.local/share/applications/sam-<slug>.desktop`, or adopted `.desktop` path):**
    - Standard Freedesktop v1.0 entry with `Exec`, `Icon`, `Terminal`, `Categories`, `StartupNotify=true`, and `X-SimpleAppManager-Id`.
    - Calls `update-desktop-database` best-effort so desktop menus pick up changes immediately.
 

@@ -22,7 +22,10 @@ use std::time::{Duration, Instant};
 
 use directories::{BaseDirs, UserDirs};
 
-use crate::models::{slugify, AppKind, JsRunnerKind, LauncherInfo, ManagedApp};
+use crate::models::{
+    slugify, strip_explicit_version, AppKind, DiscoverySource, JsRunnerKind, LauncherInfo,
+    ManagedApp, UpdateConfig, VersionSpec,
+};
 use crate::storage::atomic_write;
 
 /// Platform directories where OS launchers, wrapper scripts, icons, and PID files live.
@@ -569,8 +572,14 @@ pub fn prepare_launcher_icon(
                 .unwrap_or("png")
                 .to_ascii_lowercase();
             let dest = icons_dir.join(format!("sam-{slug}.{ext}"));
-            fs::copy(src, &dest)
-                .map_err(|e| format!("Failed copying custom icon {}: {e}", src.display()))?;
+            let same_file = match (fs::canonicalize(src), fs::canonicalize(&dest)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => src == dest,
+            };
+            if !same_file {
+                fs::copy(src, &dest)
+                    .map_err(|e| format!("Failed copying custom icon {}: {e}", src.display()))?;
+            }
             return Ok(dest);
         }
     }
@@ -671,7 +680,21 @@ pub fn create_or_update_launcher(
     terminal: bool,
     custom_icon: Option<&Path>,
 ) -> Result<LauncherInfo, String> {
-    let slug = slugify(&app.name);
+    let slug = app.slug();
+    let prev_desktop_file = app.launcher.as_ref().and_then(|l| l.desktop_file.clone());
+    let prev_wrapper_script = app.launcher.as_ref().and_then(|l| l.wrapper_script.clone());
+    let prev_windows_lnk = app.launcher.as_ref().and_then(|l| l.windows_lnk.clone());
+    let prev_macos_bundle = app
+        .launcher
+        .as_ref()
+        .and_then(|l| l.macos_app_bundle.clone());
+    let _ = (
+        &prev_desktop_file,
+        &prev_wrapper_script,
+        &prev_windows_lnk,
+        &prev_macos_bundle,
+    );
+
     #[cfg(target_os = "macos")]
     let icons_dir = &paths.macos_icons_dir;
     #[cfg(not(target_os = "macos"))]
@@ -727,6 +750,15 @@ pub fn create_or_update_launcher(
             )?;
         }
 
+        if let Some(old_lnk) = prev_windows_lnk {
+            if old_lnk != lnk_path
+                && old_lnk.parent() == Some(paths.windows_start_menu_dir.as_path())
+                && old_lnk.is_file()
+            {
+                let _ = fs::remove_file(old_lnk);
+            }
+        }
+
         info.wrapper_script = Some(cmd_path);
         info.windows_lnk = Some(lnk_path);
         info.exists = true;
@@ -758,6 +790,15 @@ pub fn create_or_update_launcher(
         let plist = render_macos_info_plist(app, &slug, has_icns);
         atomic_write(&contents_dir.join("Info.plist"), plist.as_bytes())?;
 
+        if let Some(old_bundle) = prev_macos_bundle {
+            if old_bundle != bundle_dir
+                && old_bundle.parent() == Some(paths.macos_applications_dir.as_path())
+                && old_bundle.is_dir()
+            {
+                let _ = fs::remove_dir_all(old_bundle);
+            }
+        }
+
         info.wrapper_script = Some(exec_path);
         info.macos_app_bundle = Some(bundle_dir);
         info.exists = true;
@@ -778,8 +819,12 @@ pub fn create_or_update_launcher(
             )
         })?;
 
-        let wrapper_path = paths.wrapper_path_for_slug(&slug);
-        let desktop_path = paths.desktop_path_for_slug(&slug);
+        let wrapper_path = prev_wrapper_script
+            .filter(|p| p.parent() == Some(paths.linux_bin_dir.as_path()) && p.is_file())
+            .unwrap_or_else(|| paths.wrapper_path_for_slug(&slug));
+        let desktop_path = prev_desktop_file
+            .filter(|p| p.parent() == Some(paths.linux_applications_dir.as_path()) && p.is_file())
+            .unwrap_or_else(|| paths.desktop_path_for_slug(&slug));
 
         let wrapper_script = render_linux_wrapper(app, &slug, enriched_path, &paths.pid_dir);
         atomic_write(&wrapper_path, wrapper_script.as_bytes())?;
@@ -957,23 +1002,917 @@ pub fn remove_launcher(app: &mut ManagedApp, paths: &LauncherPaths) -> Result<()
     Ok(())
 }
 
+/// Target command extracted from an OS launcher (`.desktop` file and/or wrapper script).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedLauncherTarget {
+    JsRunner {
+        runner: JsRunnerKind,
+        package: String,
+        version_spec: VersionSpec,
+        extra_args: Vec<String>,
+    },
+    AppImage {
+        path: PathBuf,
+        extra_args: Vec<String>,
+    },
+}
+
+/// Metadata parsed from an existing Linux `.desktop` entry and optional POSIX wrapper script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDesktopEntry {
+    pub desktop_path: PathBuf,
+    pub slug: String,
+    pub name: String,
+    pub comment: String,
+    pub exec: String,
+    pub icon_raw: Option<String>,
+    pub resolved_icon: Option<PathBuf>,
+    pub categories: Vec<String>,
+    pub terminal: bool,
+    pub working_dir: Option<PathBuf>,
+    pub wrapper_script: Option<PathBuf>,
+    pub exec_binary_name: Option<String>,
+    pub target: Option<ParsedLauncherTarget>,
+}
+
+fn posix_home_dir() -> Option<PathBuf> {
+    UserDirs::new()
+        .map(|u| u.home_dir().to_path_buf())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+}
+
+fn expand_posix_home(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(home) = posix_home_dir() {
+        if trimmed == "~" {
+            return home;
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return home.join(rest);
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("$HOME/")
+            .or_else(|| trimmed.strip_prefix("${HOME}/"))
+        {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn resolve_desktop_icon(icon_raw: &str, paths: &LauncherPaths) -> Option<PathBuf> {
+    let trimmed = icon_raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let expanded = expand_posix_home(trimmed);
+    if expanded.is_file() {
+        return Some(expanded);
+    }
+
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return None;
+    }
+
+    let mut dirs = vec![paths.linux_icons_dir.clone()];
+    if let Some(icons_root) = paths.linux_icons_dir.parent() {
+        dirs.push(icons_root.to_path_buf());
+        let hicolor = icons_root.join("hicolor");
+        for size_dir in [
+            "512x512", "256x256", "128x128", "64x64", "48x48", "scalable",
+        ] {
+            dirs.push(hicolor.join(size_dir).join("apps"));
+        }
+        if let Some(share_dir) = icons_root.parent() {
+            dirs.push(share_dir.join("pixmaps"));
+        }
+    }
+
+    for dir in dirs {
+        let exact = dir.join(trimmed);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        for ext in ["png", "svg", "webp", "ico", "jpg", "jpeg"] {
+            let candidate = dir.join(format!("{trimmed}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn is_freedesktop_field_code(tok: &str) -> bool {
+    matches!(
+        tok,
+        "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k" | "%v" | "%m"
+    )
+}
+
+fn split_exec_tokens(exec: &str) -> Vec<String> {
+    let raw =
+        shlex::split(exec).unwrap_or_else(|| exec.split_whitespace().map(String::from).collect());
+    raw.into_iter()
+        .filter(|tok| !is_freedesktop_field_code(tok) && tok != "$@" && tok != "$*")
+        .collect()
+}
+
+fn strip_env_prefix(tokens: &[String]) -> &[String] {
+    if tokens.is_empty() {
+        return tokens;
+    }
+    let first_name = Path::new(&tokens[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if first_name != "env" {
+        return tokens;
+    }
+
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(tok.as_str(), "-u" | "-C" | "--chdir" | "--unset") {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with("./") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    &tokens[i..]
+}
+
+fn unwrap_shell_dash_c(tokens: &[String]) -> Option<Vec<String>> {
+    let tokens = strip_env_prefix(tokens);
+    if tokens.len() < 3 {
+        return None;
+    }
+    let cmd_name = Path::new(&tokens[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !matches!(cmd_name, "sh" | "bash" | "zsh" | "dash") {
+        return None;
+    }
+    let flag = tokens[1].as_str();
+    if matches!(flag, "-c" | "-lc" | "-ic" | "-cl") {
+        let mut inner = shlex::split(&tokens[2])
+            .unwrap_or_else(|| tokens[2].split_whitespace().map(String::from).collect());
+        inner.retain(|t| t != "$@" && t != "$*");
+        return Some(inner);
+    }
+    None
+}
+
+fn parse_package_and_version(raw_pkg: &str) -> (String, VersionSpec) {
+    let trimmed = raw_pkg.trim();
+    let base = strip_explicit_version(trimmed).to_string();
+    if base.len() < trimmed.len() {
+        let suffix = trimmed[base.len()..].trim_start_matches('@');
+        if suffix.eq_ignore_ascii_case("latest") {
+            (base, VersionSpec::Latest)
+        } else if !suffix.is_empty() {
+            (base, VersionSpec::Pinned(suffix.to_string()))
+        } else {
+            (base, VersionSpec::Default)
+        }
+    } else {
+        (trimmed.to_string(), VersionSpec::Default)
+    }
+}
+
+fn parse_js_runner_tokens(tokens: &[String]) -> Option<ParsedLauncherTarget> {
+    let clean = strip_env_prefix(tokens);
+    let first = clean.first()?;
+    let cmd_base = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first.as_str())
+        .to_ascii_lowercase();
+    let cmd_norm = cmd_base
+        .strip_suffix(".cmd")
+        .or_else(|| cmd_base.strip_suffix(".exe"))
+        .or_else(|| cmd_base.strip_suffix(".bat"))
+        .unwrap_or(cmd_base.as_str());
+
+    let runner = match cmd_norm {
+        "npx" => JsRunnerKind::Npx,
+        "bunx" => JsRunnerKind::Bunx,
+        "pnpx" => JsRunnerKind::Pnpx,
+        _ => return None,
+    };
+
+    let mut explicit_pkg: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
+    let mut i = 1usize;
+
+    while i < clean.len() {
+        let tok = &clean[i];
+        if after_double_dash {
+            positional.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+
+        let before_pkg = explicit_pkg.is_none() && positional.is_empty();
+        if before_pkg {
+            if matches!(tok.as_str(), "-h" | "--help" | "-v" | "--version") {
+                return None;
+            }
+            if let Some(pkg) = tok
+                .strip_prefix("--package=")
+                .or_else(|| tok.strip_prefix("-p="))
+            {
+                if !pkg.is_empty() {
+                    explicit_pkg = Some(pkg.to_string());
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(tok.as_str(), "-p" | "--package") {
+                if let Some(pkg) = clean.get(i + 1) {
+                    explicit_pkg = Some(pkg.clone());
+                    i += 2;
+                    continue;
+                }
+                return None;
+            }
+            if matches!(
+                tok.as_str(),
+                "--cache" | "--userconfig" | "--prefix" | "--registry" | "-C" | "--dir"
+            ) {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with("--cache=")
+                || tok.starts_with("--userconfig=")
+                || tok.starts_with("--prefix=")
+                || tok.starts_with("--registry=")
+                || tok.starts_with("--dir=")
+            {
+                i += 1;
+                continue;
+            }
+            if matches!(
+                tok.as_str(),
+                "-y" | "--yes"
+                    | "-q"
+                    | "--quiet"
+                    | "--no"
+                    | "--no-install"
+                    | "--prefer-online"
+                    | "--prefer-offline"
+                    | "--ignore-existing"
+                    | "--bun"
+                    | "-b"
+                    | "--silent"
+                    | "-s"
+                    | "--offline"
+            ) {
+                i += 1;
+                continue;
+            }
+            if tok.starts_with('-') {
+                i += 1;
+                continue;
+            }
+        }
+
+        positional.push(tok.clone());
+        i += 1;
+    }
+
+    let (raw_pkg, extra_args) = if let Some(pkg) = explicit_pkg {
+        (pkg, positional)
+    } else {
+        let mut it = positional.into_iter();
+        let pkg = it.next()?;
+        (pkg, it.collect())
+    };
+
+    if raw_pkg.trim().is_empty() || raw_pkg.starts_with('-') {
+        return None;
+    }
+
+    let (package, version_spec) = parse_package_and_version(&raw_pkg);
+    Some(ParsedLauncherTarget::JsRunner {
+        runner,
+        package,
+        version_spec,
+        extra_args,
+    })
+}
+
+fn parse_appimage_tokens(tokens: &[String]) -> Option<ParsedLauncherTarget> {
+    let clean = strip_env_prefix(tokens);
+    let first = clean.first()?;
+    let path = expand_posix_home(first);
+    let is_appimage = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".appimage");
+    if !is_appimage {
+        return None;
+    }
+    Some(ParsedLauncherTarget::AppImage {
+        path,
+        extra_args: clean[1..].to_vec(),
+    })
+}
+
+fn parse_direct_target(tokens: &[String]) -> Option<ParsedLauncherTarget> {
+    if let Some(target) = parse_js_runner_tokens(tokens).or_else(|| parse_appimage_tokens(tokens)) {
+        return Some(target);
+    }
+    if let Some(shell_tokens) = unwrap_shell_dash_c(tokens) {
+        let trimmed: Vec<String> = match shell_tokens.first().map(String::as_str) {
+            Some("exec") => shell_tokens[1..].to_vec(),
+            _ => shell_tokens,
+        };
+        return parse_js_runner_tokens(&trimmed).or_else(|| parse_appimage_tokens(&trimmed));
+    }
+    None
+}
+
+fn split_shell_statements(script: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            current.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if !in_single && !in_double {
+            if ch == '\n' || ch == ';' {
+                let s = current.trim().to_string();
+                if !s.is_empty() {
+                    statements.push(s);
+                }
+                current.clear();
+                i += 1;
+                continue;
+            }
+            if ch == '&' && chars.get(i + 1) == Some(&'&') {
+                let s = current.trim().to_string();
+                if !s.is_empty() {
+                    statements.push(s);
+                }
+                current.clear();
+                i += 2;
+                continue;
+            }
+        }
+
+        current.push(ch);
+        i += 1;
+    }
+
+    let tail = current.trim().to_string();
+    if !tail.is_empty() {
+        statements.push(tail);
+    }
+    statements
+}
+
+fn parse_wrapper_script_target(
+    content: &str,
+    desktop_extra_args: &[String],
+    working_dir: &mut Option<PathBuf>,
+) -> Option<ParsedLauncherTarget> {
+    for stmt in split_shell_statements(content) {
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut tokens = shlex::split(trimmed)
+            .unwrap_or_else(|| trimmed.split_whitespace().map(String::from).collect());
+        tokens.retain(|t| t != "$@" && t != "$*");
+        if tokens.is_empty() {
+            continue;
+        }
+
+        if tokens[0] == "cd" {
+            if working_dir.is_none() {
+                if let Some(dir) = tokens.get(1) {
+                    if dir != "||" && !dir.starts_with('-') {
+                        *working_dir = Some(expand_posix_home(dir));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if matches!(
+            tokens[0].as_str(),
+            "set" | "export" | "mkdir" | "echo" | "true" | ":" | "umask" | "source" | "." | "unset"
+        ) {
+            continue;
+        }
+
+        let mut cmd_tokens = if tokens[0] == "exec" {
+            tokens[1..].to_vec()
+        } else {
+            tokens
+        };
+        if cmd_tokens.is_empty() {
+            continue;
+        }
+        if !desktop_extra_args.is_empty() {
+            cmd_tokens.extend(desktop_extra_args.iter().cloned());
+        }
+        if let Some(target) = parse_direct_target(&cmd_tokens) {
+            return Some(target);
+        }
+    }
+    None
+}
+
+/// Parses the contents of a `.desktop` file and inspects any referenced local wrapper script.
+pub fn parse_desktop_entry_text(
+    desktop_path: &Path,
+    content: &str,
+    paths: &LauncherPaths,
+) -> Option<ParsedDesktopEntry> {
+    let mut in_main = false;
+    let mut entry_type: Option<String> = None;
+    let mut no_display = false;
+    let mut hidden = false;
+    let mut name: Option<String> = None;
+    let mut comment = String::new();
+    let mut exec: Option<String> = None;
+    let mut icon_raw: Option<String> = None;
+    let mut terminal = false;
+    let mut categories: Vec<String> = Vec::new();
+    let mut working_dir: Option<PathBuf> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_main = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.contains('[') {
+            continue;
+        }
+        match key {
+            "Type" => entry_type = Some(val.to_string()),
+            "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+            "Name" => {
+                if !val.is_empty() {
+                    name = Some(val.to_string());
+                }
+            }
+            "Comment" => comment = val.to_string(),
+            "Exec" => {
+                if !val.is_empty() {
+                    exec = Some(val.to_string());
+                }
+            }
+            "Icon" => {
+                if !val.is_empty() {
+                    icon_raw = Some(val.to_string());
+                }
+            }
+            "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
+            "Categories" => {
+                categories = val
+                    .split(';')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+            }
+            "Path" if !val.is_empty() => {
+                working_dir = Some(expand_posix_home(val));
+            }
+            _ => {}
+        }
+    }
+
+    if !entry_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("Application"))
+    {
+        return None;
+    }
+    if no_display || hidden {
+        return None;
+    }
+
+    let name = name?;
+    let exec = exec?;
+
+    if categories.is_empty() {
+        categories.push("Utility".to_string());
+    }
+
+    let raw_stem = desktop_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&name);
+    let slug_base = raw_stem.strip_prefix("sam-").unwrap_or(raw_stem);
+    let slug = {
+        let s = slugify(slug_base);
+        if s.is_empty() {
+            slugify(&name)
+        } else {
+            s
+        }
+    };
+
+    let resolved_icon = icon_raw
+        .as_deref()
+        .and_then(|raw| resolve_desktop_icon(raw, paths));
+
+    let exec_tokens = split_exec_tokens(&exec);
+    let cmd_tokens = strip_env_prefix(&exec_tokens);
+    let exec_binary_name = cmd_tokens.first().and_then(|first| {
+        let p = expand_posix_home(first);
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
+    });
+
+    let mut wrapper_script: Option<PathBuf> = None;
+    let mut target = parse_direct_target(&exec_tokens);
+
+    if target.is_none() {
+        if let Some(first_cmd) = cmd_tokens.first() {
+            let candidate = if first_cmd.contains('/')
+                || first_cmd.contains('\\')
+                || first_cmd.starts_with('~')
+                || first_cmd.starts_with("$HOME")
+            {
+                expand_posix_home(first_cmd)
+            } else {
+                paths.linux_bin_dir.join(first_cmd)
+            };
+            if candidate.is_file() && fs::metadata(&candidate).is_ok_and(|m| m.len() <= 65_536) {
+                if let Ok(script_text) = fs::read_to_string(&candidate) {
+                    if script_text.starts_with("#!") {
+                        wrapper_script = Some(candidate);
+                        let desktop_extra_args = if cmd_tokens.len() > 1 {
+                            &cmd_tokens[1..]
+                        } else {
+                            &[]
+                        };
+                        target = parse_wrapper_script_target(
+                            &script_text,
+                            desktop_extra_args,
+                            &mut working_dir,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Some(ParsedDesktopEntry {
+        desktop_path: desktop_path.to_path_buf(),
+        slug,
+        name,
+        comment,
+        exec,
+        icon_raw,
+        resolved_icon,
+        categories,
+        terminal,
+        working_dir,
+        wrapper_script,
+        exec_binary_name,
+        target,
+    })
+}
+
+/// Reads and parses a `.desktop` file from disk.
+pub fn parse_desktop_entry_file(
+    desktop_path: &Path,
+    paths: &LauncherPaths,
+) -> Option<ParsedDesktopEntry> {
+    if !desktop_path.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(desktop_path).ok()?;
+    parse_desktop_entry_text(desktop_path, &content, paths)
+}
+
+/// Scans `paths.linux_applications_dir` for valid `Type=Application` `.desktop` launchers.
+pub fn scan_existing_linux_launchers(paths: &LauncherPaths) -> Vec<ParsedDesktopEntry> {
+    let Ok(read_dir) = fs::read_dir(&paths.linux_applications_dir) else {
+        return Vec::new();
+    };
+    let mut desktop_files: Vec<PathBuf> = read_dir
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
+        })
+        .collect();
+    desktop_files.sort();
+
+    desktop_files
+        .into_iter()
+        .filter_map(|p| parse_desktop_entry_file(&p, paths))
+        .collect()
+}
+
+/// Builds a `LauncherInfo` record from a parsed Linux `.desktop` entry.
+pub fn launcher_info_from_desktop_entry(entry: &ParsedDesktopEntry) -> LauncherInfo {
+    LauncherInfo {
+        slug: entry.slug.clone(),
+        desktop_file: Some(entry.desktop_path.clone()),
+        wrapper_script: entry.wrapper_script.clone(),
+        windows_lnk: None,
+        macos_app_bundle: None,
+        icon_path: entry.resolved_icon.clone(),
+        categories: entry.categories.clone(),
+        terminal: entry.terminal,
+        exists: true,
+    }
+}
+
+/// Discovers runnable JS Runner and AppImage apps from pre-existing Linux `.desktop` launchers.
+pub fn discover_apps_from_linux_launchers(paths: &LauncherPaths) -> Vec<ManagedApp> {
+    let entries = scan_existing_linux_launchers(paths);
+    let mut apps: Vec<ManagedApp> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for entry in entries {
+        let Some(target) = entry.target.clone() else {
+            continue;
+        };
+        let launcher_info = launcher_info_from_desktop_entry(&entry);
+
+        let app = match target {
+            ParsedLauncherTarget::JsRunner {
+                runner,
+                package,
+                version_spec,
+                extra_args,
+            } => {
+                let base_pkg = strip_explicit_version(package.trim()).to_string();
+                let id = format!("js:{}:{base_pkg}", runner.executable_name());
+                let binary_name =
+                    Some(base_pkg.rsplit('/').next().unwrap_or(&base_pkg).to_string());
+                ManagedApp {
+                    id,
+                    name: entry.name.clone(),
+                    description: entry.comment.clone(),
+                    kind: AppKind::JsRunner {
+                        runner,
+                        package: base_pkg,
+                        version_spec,
+                        extra_args,
+                        binary_name,
+                        working_dir: entry.working_dir.clone(),
+                    },
+                    launcher: Some(launcher_info),
+                    icon_path: entry.resolved_icon.clone(),
+                    update: UpdateConfig::default(),
+                    discovered_source: DiscoverySource::SystemLauncher,
+                    favorite: false,
+                    custom_port: None,
+                    notes: String::new(),
+                }
+            }
+            ParsedLauncherTarget::AppImage { path, extra_args } => {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("AppImage");
+                let id = format!("appimage:{}", slugify(fname));
+                let description = if entry.comment.is_empty() {
+                    format!("AppImage ({})", path.display())
+                } else {
+                    entry.comment.clone()
+                };
+                ManagedApp {
+                    id,
+                    name: entry.name.clone(),
+                    description,
+                    kind: AppKind::AppImage {
+                        path,
+                        extra_args,
+                        working_dir: entry.working_dir.clone(),
+                    },
+                    launcher: Some(launcher_info),
+                    icon_path: entry.resolved_icon.clone(),
+                    update: UpdateConfig::default(),
+                    discovered_source: DiscoverySource::SystemLauncher,
+                    favorite: false,
+                    custom_port: None,
+                    notes: String::new(),
+                }
+            }
+        };
+
+        if seen_ids.insert(app.id.clone()) {
+            apps.push(app);
+        }
+    }
+
+    apps
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Finds the best matching Linux `.desktop` launcher entry for `app` using exact path, `sam-*`, semantic target, or name/slug fallback.
+pub fn match_existing_desktop_entry<'a>(
+    app: &ManagedApp,
+    entries: &'a [ParsedDesktopEntry],
+    paths: &LauncherPaths,
+) -> Option<&'a ParsedDesktopEntry> {
+    if entries.is_empty() {
+        return None;
+    }
+
+    // 1. Existing recorded desktop_file path
+    if let Some(df) = app.launcher.as_ref().and_then(|l| l.desktop_file.as_ref()) {
+        if let Some(found) = entries.iter().find(|e| paths_match(&e.desktop_path, df)) {
+            return Some(found);
+        }
+    }
+
+    // 2. Standard sam-<slug>.desktop path
+    let slug = app.slug();
+    let standard = paths.desktop_path_for_slug(&slug);
+    if let Some(found) = entries
+        .iter()
+        .find(|e| paths_match(&e.desktop_path, &standard))
+    {
+        return Some(found);
+    }
+
+    // 3. Semantic match by parsed launcher target (package or AppImage path)
+    match &app.kind {
+        AppKind::JsRunner {
+            runner,
+            package,
+            binary_name,
+            ..
+        } => {
+            let app_pkg = strip_explicit_version(package.trim()).to_ascii_lowercase();
+            // Prefer exact runner + package match
+            if let Some(found) = entries.iter().find(|e| {
+                matches!(
+                    &e.target,
+                    Some(ParsedLauncherTarget::JsRunner {
+                        runner: r,
+                        package: p,
+                        ..
+                    }) if r == runner && strip_explicit_version(p.trim()).eq_ignore_ascii_case(&app_pkg)
+                )
+            }) {
+                return Some(found);
+            }
+            // Fall back to any JS runner executing the same package
+            if let Some(found) = entries.iter().find(|e| {
+                matches!(
+                    &e.target,
+                    Some(ParsedLauncherTarget::JsRunner { package: p, .. })
+                        if strip_explicit_version(p.trim()).eq_ignore_ascii_case(&app_pkg)
+                )
+            }) {
+                return Some(found);
+            }
+            // Match by binary name when name or slug relates to the desktop entry
+            if let Some(bin) = binary_name.as_deref().filter(|b| !b.is_empty()) {
+                let bin_lower = bin.to_ascii_lowercase();
+                let name_trimmed = app.name.trim();
+                if let Some(found) = entries.iter().find(|e| {
+                    e.exec_binary_name
+                        .as_deref()
+                        .is_some_and(|eb| eb.eq_ignore_ascii_case(bin))
+                        && (e.slug.eq_ignore_ascii_case(&slug)
+                            || e.name.trim().eq_ignore_ascii_case(name_trimmed)
+                            || e.slug.to_ascii_lowercase().contains(&bin_lower))
+                }) {
+                    return Some(found);
+                }
+            }
+        }
+        AppKind::AppImage { path, .. } => {
+            let app_fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if let Some(found) = entries.iter().find(|e| match &e.target {
+                Some(ParsedLauncherTarget::AppImage { path: ep, .. }) => {
+                    paths_match(ep, path)
+                        || (!app_fname.is_empty()
+                            && ep
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|f| f.eq_ignore_ascii_case(app_fname)))
+                }
+                _ => false,
+            }) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 4. Fallback slug / exact Name match ONLY when entry does not target another known app
+    let app_name_trimmed = app.name.trim();
+    entries.iter().find(|e| {
+        e.target.is_none()
+            && (e.slug.eq_ignore_ascii_case(&slug)
+                || e.name.trim().eq_ignore_ascii_case(app_name_trimmed))
+    })
+}
+
 /// Checks the filesystem to see whether an app already has a launcher installed.
 pub fn detect_existing_launcher(app: &ManagedApp, paths: &LauncherPaths) -> Option<LauncherInfo> {
+    #[cfg(not(target_os = "linux"))]
     let slug = app.slug();
 
     #[cfg(target_os = "windows")]
     {
-        let lnk = app
+        let primary_lnk = app
             .launcher
             .as_ref()
             .and_then(|l| l.windows_lnk.clone())
             .unwrap_or_else(|| paths.windows_lnk_for_name(&app.name, &slug));
+        let lnk = [
+            primary_lnk,
+            paths.windows_start_menu_dir.join(format!("{slug}.lnk")),
+            paths.windows_start_menu_dir.join(format!("sam-{slug}.lnk")),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
         let cmd = app
             .launcher
             .as_ref()
             .and_then(|l| l.wrapper_script.clone())
             .unwrap_or_else(|| paths.windows_cmd_for_slug(&slug));
-        if lnk.is_file() {
+        if let Some(lnk) = lnk {
             return Some(LauncherInfo {
                 slug,
                 desktop_file: None,
@@ -1000,8 +1939,17 @@ pub fn detect_existing_launcher(app: &ManagedApp, paths: &LauncherPaths) -> Opti
             .as_ref()
             .and_then(|l| l.macos_app_bundle.clone())
             .unwrap_or_else(|| paths.macos_app_bundle_for_name(&app.name, &slug));
-        let exec_path = bundle.join("Contents/MacOS/sam-launcher");
-        if exec_path.is_file() {
+        let sam_exec = bundle.join("Contents/MacOS/sam-launcher");
+        let exec_path = if sam_exec.is_file() {
+            Some(sam_exec)
+        } else if bundle.join("Contents/Info.plist").is_file() {
+            fs::read_dir(bundle.join("Contents/MacOS"))
+                .ok()
+                .and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.is_file()))
+        } else {
+            None
+        };
+        if let Some(exec_path) = exec_path {
             return Some(LauncherInfo {
                 slug,
                 desktop_file: None,
@@ -1023,32 +1971,16 @@ pub fn detect_existing_launcher(app: &ManagedApp, paths: &LauncherPaths) -> Opti
 
     #[cfg(target_os = "linux")]
     {
-        let desktop = app
-            .launcher
-            .as_ref()
-            .and_then(|l| l.desktop_file.clone())
-            .unwrap_or_else(|| paths.desktop_path_for_slug(&slug));
-        let wrapper = app
-            .launcher
-            .as_ref()
-            .and_then(|l| l.wrapper_script.clone())
-            .unwrap_or_else(|| paths.wrapper_path_for_slug(&slug));
-        if desktop.is_file() {
-            return Some(LauncherInfo {
-                slug,
-                desktop_file: Some(desktop),
-                wrapper_script: wrapper.is_file().then_some(wrapper),
-                windows_lnk: None,
-                macos_app_bundle: None,
-                icon_path: app.icon_path.clone(),
-                categories: app
-                    .launcher
-                    .as_ref()
-                    .map(|l| l.categories.clone())
-                    .unwrap_or_else(|| vec!["Utility".to_string()]),
-                terminal: app.launcher.as_ref().is_some_and(|l| l.terminal),
-                exists: true,
-            });
+        let entries = scan_existing_linux_launchers(paths);
+        if let Some(matched) = match_existing_desktop_entry(app, &entries, paths) {
+            return Some(launcher_info_from_desktop_entry(matched));
+        }
+
+        if let Some(explicit_desktop) = app.launcher.as_ref().and_then(|l| l.desktop_file.as_ref())
+        {
+            if let Some(parsed) = parse_desktop_entry_file(explicit_desktop, paths) {
+                return Some(launcher_info_from_desktop_entry(&parsed));
+            }
         }
         None
     }
@@ -1063,7 +1995,6 @@ pub fn detect_existing_launcher(app: &ManagedApp, paths: &LauncherPaths) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{DiscoverySource, UpdateConfig, VersionSpec};
     use tempfile::TempDir;
 
     fn sample_js_app() -> ManagedApp {
@@ -1188,6 +2119,193 @@ mod tests {
         );
         assert!(terminal_script.contains("/usr/bin/osascript"));
         assert!(terminal_script.contains("tell application \"Terminal\""));
+    }
+
+    #[test]
+    fn parses_manual_deepseek_harness_desktop_and_wrapper() {
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let apps_dir = dir.path().join("applications");
+        let icons_dir = dir.path().join("icons/simple-app-manager");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(dir.path().join("icons")).unwrap();
+
+        let wrapper_path = bin_dir.join("deepseek-harness");
+        fs::write(
+            &wrapper_path,
+            "#!/usr/bin/env bash\nexec npx -y @deepseek-ai/dsh web\n",
+        )
+        .unwrap();
+
+        let icon_path = dir.path().join("icons/deepseek-harness.png");
+        fs::write(&icon_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let desktop_path = apps_dir.join("deepseek-harness.desktop");
+        let wrapper_fwd = wrapper_path.to_string_lossy().replace('\\', "/");
+        let icon_fwd = icon_path.to_string_lossy().replace('\\', "/");
+        let desktop_body = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=DeepSeek Harness\n\
+             Comment=Avvia DeepSeek Harness tramite npx\n\
+             Exec={wrapper_fwd}\n\
+             Icon={icon_fwd}\n\
+             Terminal=false\n\
+             Categories=Development;Utility;\n"
+        );
+        fs::write(&desktop_path, desktop_body).unwrap();
+
+        let paths = LauncherPaths::with_dirs(
+            bin_dir,
+            apps_dir,
+            icons_dir,
+            dir.path().join("win_start"),
+            dir.path().join("win_wrap"),
+            dir.path().join("mac_apps"),
+            dir.path().join("mac_icons"),
+            dir.path().join("pids"),
+        );
+
+        let entries = scan_existing_linux_launchers(&paths);
+        assert_eq!(entries.len(), 1);
+        let parsed = &entries[0];
+        assert_eq!(parsed.name, "DeepSeek Harness");
+        assert_eq!(parsed.comment, "Avvia DeepSeek Harness tramite npx");
+        assert_eq!(parsed.slug, "deepseek-harness");
+        assert!(!parsed.terminal);
+        assert_eq!(
+            parsed.categories,
+            vec!["Development".to_string(), "Utility".to_string()]
+        );
+        assert_eq!(parsed.resolved_icon.as_deref(), Some(icon_path.as_path()));
+        assert_eq!(
+            parsed.wrapper_script.as_deref(),
+            Some(wrapper_path.as_path())
+        );
+        assert_eq!(
+            parsed.target,
+            Some(ParsedLauncherTarget::JsRunner {
+                runner: JsRunnerKind::Npx,
+                package: "@deepseek-ai/dsh".to_string(),
+                version_spec: VersionSpec::Default,
+                extra_args: vec!["web".to_string()],
+            })
+        );
+
+        let existing_npx_app = ManagedApp {
+            id: "js:npx:@deepseek-ai/dsh".to_string(),
+            name: "Dsh".to_string(),
+            description: String::new(),
+            kind: AppKind::JsRunner {
+                runner: JsRunnerKind::Npx,
+                package: "@deepseek-ai/dsh".to_string(),
+                version_spec: VersionSpec::Default,
+                extra_args: Vec::new(),
+                binary_name: Some("dsh".to_string()),
+                working_dir: None,
+            },
+            launcher: None,
+            icon_path: None,
+            update: UpdateConfig::default(),
+            discovered_source: DiscoverySource::NpxCache,
+            favorite: false,
+            custom_port: None,
+            notes: String::new(),
+        };
+
+        let matched = match_existing_desktop_entry(&existing_npx_app, &entries, &paths).unwrap();
+        assert_eq!(matched.desktop_path, desktop_path);
+
+        let discovered = discover_apps_from_linux_launchers(&paths);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "js:npx:@deepseek-ai/dsh");
+        assert_eq!(discovered[0].name, "DeepSeek Harness");
+        assert!(discovered[0].has_active_launcher());
+    }
+
+    #[test]
+    fn prepare_launcher_icon_does_not_truncate_when_src_equals_dest() {
+        let dir = TempDir::new().unwrap();
+        let icons_dir = dir.path().join("icons");
+        fs::create_dir_all(&icons_dir).unwrap();
+        let dest = icons_dir.join("sam-deepseek-harness.png");
+        let payload = b"\x89PNG\r\n\x1a\ntest-icon-bytes";
+        fs::write(&dest, payload).unwrap();
+
+        let app = sample_js_app();
+        let out = prepare_launcher_icon(&app, "deepseek-harness", &icons_dir, Some(&dest)).unwrap();
+        assert_eq!(out, dest);
+        assert_eq!(fs::read(&out).unwrap(), payload);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn editing_adopted_launcher_updates_in_place_without_duplicate() {
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let apps_dir = dir.path().join("applications");
+        let icons_dir = dir.path().join("icons/simple-app-manager");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(&icons_dir).unwrap();
+
+        let wrapper_path = bin_dir.join("deepseek-harness");
+        fs::write(
+            &wrapper_path,
+            "#!/usr/bin/env bash\nexec npx -y @deepseek-ai/dsh web\n",
+        )
+        .unwrap();
+
+        let icon_path = icons_dir.join("deepseek-harness.png");
+        fs::write(&icon_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let desktop_path = apps_dir.join("deepseek-harness.desktop");
+        fs::write(
+            &desktop_path,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=DeepSeek Harness\nExec={}\nIcon={}\nTerminal=false\nCategories=Development;Utility;\n",
+                wrapper_path.display(),
+                icon_path.display()
+            ),
+        )
+        .unwrap();
+
+        let paths = LauncherPaths::with_dirs(
+            bin_dir.clone(),
+            apps_dir.clone(),
+            icons_dir,
+            dir.path().join("win_start"),
+            dir.path().join("win_wrap"),
+            dir.path().join("mac_apps"),
+            dir.path().join("mac_icons"),
+            dir.path().join("pids"),
+        );
+
+        let mut app = discover_apps_from_linux_launchers(&paths)
+            .into_iter()
+            .next()
+            .unwrap();
+        let updated = create_or_update_launcher(
+            &mut app,
+            &paths,
+            "/usr/bin",
+            vec!["Development".to_string(), "Utility".to_string()],
+            false,
+            Some(&icon_path),
+        )
+        .unwrap();
+
+        assert_eq!(
+            updated.desktop_file.as_deref(),
+            Some(desktop_path.as_path())
+        );
+        assert_eq!(
+            updated.wrapper_script.as_deref(),
+            Some(wrapper_path.as_path())
+        );
+        assert!(!paths.desktop_path_for_slug("deepseek-harness").exists());
+        assert_eq!(scan_existing_linux_launchers(&paths).len(), 1);
     }
 
     #[test]

@@ -31,7 +31,9 @@ use crate::i18n::{
     format_memory_mb, launcher_removed_toast, launcher_saved_toast, resolve_language,
     running_on_port, t, update_done_toast, TextKey,
 };
-use crate::launcher::{create_or_update_launcher, remove_launcher, LauncherPaths};
+use crate::launcher::{
+    create_or_update_launcher, prepare_launcher_icon, remove_launcher, LauncherPaths,
+};
 use crate::license::{current_epoch_secs, is_acceptance_valid};
 use crate::models::{
     slugify, AppConfig, AppFilter, AppKind, DiscoverySource, Language, LanguagePreference,
@@ -88,6 +90,7 @@ enum BgMessage {
         result: Result<crate::updater::DownloadResult, String>,
         display_name: String,
         update_url: String,
+        custom_icon: Option<PathBuf>,
         create_launcher: bool,
     },
     AppImageUpdateCompleted {
@@ -445,12 +448,25 @@ impl SimpleAppManagerApp {
         }
     }
 
+    fn active_icons_dir(&self) -> &std::path::Path {
+        #[cfg(target_os = "macos")]
+        {
+            &self.launcher_paths.macos_icons_dir
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &self.launcher_paths.linux_icons_dir
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start_appimage_download(
         &mut self,
         url: String,
         target_folder: PathBuf,
         display_name: String,
         save_update_url: String,
+        custom_icon: Option<PathBuf>,
         create_launcher: bool,
         ctx: &egui::Context,
     ) {
@@ -468,6 +484,7 @@ impl SimpleAppManagerApp {
                 result,
                 display_name,
                 update_url: save_update_url,
+                custom_icon,
                 create_launcher,
             });
             ctx_clone.request_repaint();
@@ -481,6 +498,7 @@ impl SimpleAppManagerApp {
                     self.apps = apps;
                     self.runners = runners;
                     self.scanning = false;
+                    self.icon_cache.clear();
                     let _ = self.storage.save_apps(&self.apps);
                     self.trigger_immediate_process_refresh(ctx);
                 }
@@ -514,6 +532,7 @@ impl SimpleAppManagerApp {
                     result,
                     display_name,
                     update_url,
+                    custom_icon,
                     create_launcher,
                 } => {
                     self.add_appimage_state.downloading = false;
@@ -539,7 +558,7 @@ impl SimpleAppManagerApp {
                                     working_dir: None,
                                 },
                                 launcher: None,
-                                icon_path: None,
+                                icon_path: custom_icon.clone(),
                                 update: UpdateConfig {
                                     update_url: Some(update_url),
                                     last_updated: Some(chrono::Utc::now().to_rfc3339()),
@@ -559,10 +578,23 @@ impl SimpleAppManagerApp {
                                     &enriched,
                                     vec!["Utility".to_string()],
                                     false,
-                                    None,
+                                    custom_icon.as_deref(),
                                 ) {
                                     self.set_toast(e, ToastLevel::Error);
                                 }
+                            } else if let Some(ic) = custom_icon.as_deref() {
+                                let slug = app.slug();
+                                if let Ok(dest) = prepare_launcher_icon(
+                                    &app,
+                                    &slug,
+                                    self.active_icons_dir(),
+                                    Some(ic),
+                                ) {
+                                    app.icon_path = Some(dest);
+                                }
+                            }
+                            if let Some(p) = &app.icon_path {
+                                self.icon_cache.invalidate(p);
                             }
 
                             self.apps.retain(|a| a.id != app.id);
@@ -570,6 +602,7 @@ impl SimpleAppManagerApp {
                             self.save_all_state();
                             self.add_appimage_state.download_url.clear();
                             self.add_appimage_state.name.clear();
+                            self.add_appimage_state.custom_icon.clear();
                             self.active_tab = ActiveTab::Apps;
                             self.set_toast(update_done_toast(self.lang, &title), ToastLevel::Info);
                         }
@@ -728,11 +761,14 @@ impl SimpleAppManagerApp {
 
         let custom_icon =
             Some(PathBuf::from(editor.custom_icon_str.trim())).filter(|p| p.is_file());
-        if custom_icon.is_none() && editor.custom_icon_str.trim().is_empty() {
-            app.icon_path = None;
-        }
         if let Some(prev) = &app.icon_path {
             self.icon_cache.invalidate(prev);
+        }
+        if let Some(prev_launcher_icon) = app.launcher.as_ref().and_then(|l| l.icon_path.as_ref()) {
+            self.icon_cache.invalidate(prev_launcher_icon);
+        }
+        if custom_icon.is_none() && editor.custom_icon_str.trim().is_empty() {
+            app.icon_path = None;
         }
 
         let enriched = build_enriched_path();
@@ -746,6 +782,9 @@ impl SimpleAppManagerApp {
             custom_icon.as_deref(),
         ) {
             Ok(_) => {
+                if let Some(new_icon) = &app.icon_path {
+                    self.icon_cache.invalidate(new_icon);
+                }
                 let msg = launcher_saved_toast(self.lang, &app.name);
                 self.apps[idx] = app;
                 self.save_all_state();
@@ -908,42 +947,55 @@ impl SimpleAppManagerApp {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                // Icon tile (42x42)
-                                if let Some(tex) = self.icon_cache.get_or_load(ctx, app) {
-                                    ui.add(
-                                        egui::Image::new(tex)
-                                            .fit_to_exact_size(Vec2::splat(42.0))
-                                            .corner_radius(CornerRadius::same(8)),
-                                    );
-                                } else {
-                                    let initials: String = app
-                                        .name
-                                        .split_whitespace()
-                                        .filter_map(|w| w.chars().next())
-                                        .take(2)
-                                        .map(|c| c.to_ascii_uppercase())
-                                        .collect();
-                                    let tile_text = if initials.is_empty() {
-                                        "AP".to_string()
+                                // Clickable icon tile (42x42)
+                                let tile_resp =
+                                    if let Some(tex) = self.icon_cache.get_or_load(ctx, app) {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(Vec2::splat(42.0))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .sense(egui::Sense::click()),
+                                        )
                                     } else {
-                                        initials
-                                    };
-                                    egui::Frame::new()
-                                        .fill(accent)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::same(0))
-                                        .show(ui, |ui| {
-                                            ui.set_min_size(Vec2::splat(42.0));
-                                            ui.set_max_size(Vec2::splat(42.0));
-                                            ui.centered_and_justified(|ui| {
-                                                ui.label(
-                                                    RichText::new(tile_text)
-                                                        .color(Color32::WHITE)
-                                                        .strong()
-                                                        .size(16.0),
-                                                );
+                                        let initials: String = app
+                                            .name
+                                            .split_whitespace()
+                                            .filter_map(|w| w.chars().next())
+                                            .take(2)
+                                            .map(|c| c.to_ascii_uppercase())
+                                            .collect();
+                                        let tile_text = if initials.is_empty() {
+                                            "AP".to_string()
+                                        } else {
+                                            initials
+                                        };
+                                        let frame_resp = egui::Frame::new()
+                                            .fill(accent)
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::same(0))
+                                            .show(ui, |ui| {
+                                                ui.set_min_size(Vec2::splat(42.0));
+                                                ui.set_max_size(Vec2::splat(42.0));
+                                                ui.centered_and_justified(|ui| {
+                                                    ui.label(
+                                                        RichText::new(tile_text)
+                                                            .color(Color32::WHITE)
+                                                            .strong()
+                                                            .size(16.0),
+                                                    );
+                                                });
                                             });
-                                        });
+                                        ui.interact(
+                                            frame_resp.response.rect,
+                                            ui.id().with(("icon_tile", &app.id)),
+                                            egui::Sense::click(),
+                                        )
+                                    };
+                                let tile_resp = tile_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(t(lang, TextKey::IconTileTooltip));
+                                if tile_resp.clicked() {
+                                    action_edit_launcher = Some(app.clone());
                                 }
 
                                 ui.add_space(6.0);
@@ -976,6 +1028,9 @@ impl SimpleAppManagerApp {
                                             }
                                             DiscoverySource::AppImageFolder => {
                                                 TextKey::BadgeSourceFolder
+                                            }
+                                            DiscoverySource::SystemLauncher => {
+                                                TextKey::BadgeSourceLauncher
                                             }
                                             DiscoverySource::Manual => TextKey::BadgeSourceManual,
                                         };
@@ -1294,10 +1349,18 @@ impl eframe::App for SimpleAppManagerApp {
             match self.active_tab {
                 ActiveTab::Apps => self.draw_apps_dashboard(ui, ctx),
                 ActiveTab::AddJs => {
-                    match show_add_js_view(ui, lang, &mut self.add_js_state, &self.runners) {
+                    match show_add_js_view(
+                        ui,
+                        ctx,
+                        lang,
+                        &mut self.add_js_state,
+                        &self.runners,
+                        &mut self.icon_cache,
+                    ) {
                         AddJsAction::None => {}
                         AddJsAction::Create(boxed_app, create_now) => {
                             let mut app = *boxed_app;
+                            let custom_icon = app.icon_path.clone();
                             if create_now {
                                 let enriched = build_enriched_path();
                                 if let Err(e) = create_or_update_launcher(
@@ -1306,10 +1369,23 @@ impl eframe::App for SimpleAppManagerApp {
                                     &enriched,
                                     vec!["Utility".to_string()],
                                     false,
-                                    None,
+                                    custom_icon.as_deref(),
                                 ) {
                                     self.set_toast(e, ToastLevel::Error);
                                 }
+                            } else if let Some(ic) = custom_icon.as_deref() {
+                                let slug = app.slug();
+                                if let Ok(dest) = prepare_launcher_icon(
+                                    &app,
+                                    &slug,
+                                    self.active_icons_dir(),
+                                    Some(ic),
+                                ) {
+                                    app.icon_path = Some(dest);
+                                }
+                            }
+                            if let Some(p) = &app.icon_path {
+                                self.icon_cache.invalidate(p);
                             }
                             let name = app.name.clone();
                             self.apps.retain(|a| a.id != app.id);
@@ -1322,10 +1398,17 @@ impl eframe::App for SimpleAppManagerApp {
                     }
                 }
                 ActiveTab::AddAppImage => {
-                    match show_add_appimage_view(ui, lang, &mut self.add_appimage_state) {
+                    match show_add_appimage_view(
+                        ui,
+                        ctx,
+                        lang,
+                        &mut self.add_appimage_state,
+                        &mut self.icon_cache,
+                    ) {
                         AddAppImageAction::None => {}
                         AddAppImageAction::RegisterLocal(boxed_app, create_now) => {
                             let mut app = *boxed_app;
+                            let custom_icon = app.icon_path.clone();
                             if create_now {
                                 let enriched = build_enriched_path();
                                 if let Err(e) = create_or_update_launcher(
@@ -1334,10 +1417,23 @@ impl eframe::App for SimpleAppManagerApp {
                                     &enriched,
                                     vec!["Utility".to_string()],
                                     false,
-                                    None,
+                                    custom_icon.as_deref(),
                                 ) {
                                     self.set_toast(e, ToastLevel::Error);
                                 }
+                            } else if let Some(ic) = custom_icon.as_deref() {
+                                let slug = app.slug();
+                                if let Ok(dest) = prepare_launcher_icon(
+                                    &app,
+                                    &slug,
+                                    self.active_icons_dir(),
+                                    Some(ic),
+                                ) {
+                                    app.icon_path = Some(dest);
+                                }
+                            }
+                            if let Some(p) = &app.icon_path {
+                                self.icon_cache.invalidate(p);
                             }
                             let name = app.name.clone();
                             self.apps.retain(|a| a.id != app.id);
@@ -1346,6 +1442,7 @@ impl eframe::App for SimpleAppManagerApp {
                             self.add_appimage_state.local_path.clear();
                             self.add_appimage_state.name.clear();
                             self.add_appimage_state.update_url.clear();
+                            self.add_appimage_state.custom_icon.clear();
                             self.active_tab = ActiveTab::Apps;
                             self.set_toast(app_added_toast(lang, &name), ToastLevel::Info);
                         }
@@ -1354,6 +1451,7 @@ impl eframe::App for SimpleAppManagerApp {
                             target_folder,
                             display_name,
                             save_update_url,
+                            custom_icon,
                             create_launcher,
                         } => {
                             self.start_appimage_download(
@@ -1361,6 +1459,7 @@ impl eframe::App for SimpleAppManagerApp {
                                 target_folder,
                                 display_name,
                                 save_update_url,
+                                custom_icon,
                                 create_launcher,
                                 ctx,
                             );
@@ -1408,7 +1507,7 @@ impl eframe::App for SimpleAppManagerApp {
 
         // Launcher Editor Modal
         if let Some(editor) = &mut self.launcher_editor {
-            match show_launcher_editor_modal(ctx, lang, editor) {
+            match show_launcher_editor_modal(ctx, lang, editor, &mut self.icon_cache) {
                 LauncherEditorAction::None => {}
                 LauncherEditorAction::Save => self.apply_launcher_editor_save(),
                 LauncherEditorAction::RemoveLauncher => self.apply_launcher_editor_remove(),
