@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux system libraries & AppImage tools
         run: |
@@ -93,13 +93,13 @@ jobs:
           ./SimpleAppManager-x86_64.AppImage --appimage-extract-and-run --version
 
       - name: Upload Linux tar.gz artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: simple-app-manager-linux-x86_64
           path: simple-app-manager-linux-x86_64.tar.gz
 
       - name: Upload Linux AppImage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SimpleAppManager-x86_64.AppImage
           path: SimpleAppManager-x86_64.AppImage
@@ -109,7 +109,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -134,7 +134,7 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath "simple-app-manager-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: simple-app-manager-windows-x86_64
           path: simple-app-manager-windows-x86_64.zip
@@ -146,7 +146,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
@@ -190,7 +190,9 @@ jobs:
           cp AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
           cp LICENSE LICENSE.it NOTICE.md NOTICE_IT.md README.md "$APP_DIR/Contents/Resources/"
 
-          cat <<'EOF' > "$APP_DIR/Contents/Info.plist"
+          APP_VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+
+          cat <<EOF > "$APP_DIR/Contents/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -202,9 +204,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>it.rubensrainelli.simple-app-manager</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>${APP_VERSION}</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>${APP_VERSION}</string>
             <key>CFBundleExecutable</key>
             <string>simple-app-manager</string>
             <key>CFBundlePackageType</key>
@@ -230,13 +232,13 @@ jobs:
           hdiutil create -volname "Simple App Manager" -srcfolder dmg_stage -ov -format UDZO SimpleAppManager-macos-universal.dmg
 
       - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SimpleAppManager-macos-universal.dmg
           path: SimpleAppManager-macos-universal.dmg
 
       - name: Upload macOS tar.gz artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: simple-app-manager-macos-universal
           path: simple-app-manager-macos-universal.tar.gz
@@ -248,7 +250,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -259,7 +261,7 @@ jobs:
           sha256sum * > SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |

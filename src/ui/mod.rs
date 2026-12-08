@@ -15,6 +15,7 @@
 
 pub mod icons;
 pub mod modals;
+pub mod quick_list;
 pub mod settings;
 pub mod terminal_tab;
 
@@ -67,6 +68,7 @@ use self::modals::{
     AddJsAction, AddJsAppState, LauncherEditorAction, LauncherEditorState, MoveAppImageAction,
     MoveAppImagePromptState, PeflGateAction, PeflGateState, PendingLauncherCreation,
 };
+use self::quick_list::{show_quick_list_view, QuickListAction, QuickListState};
 use self::settings::{show_settings_view, SelfUpdateUiStatus, SettingsAction, SettingsViewState};
 use self::terminal_tab::{show_terminal_and_sequences_tab, TerminalTabAction, TerminalTabState};
 
@@ -176,6 +178,9 @@ pub struct SimpleAppManagerApp {
     tray_fallback_reason: Option<String>,
     last_tray_snapshot: Option<TrayStateSnapshot>,
     window_visible: bool,
+    quick_list_mode: bool,
+    quick_list_state: QuickListState,
+    saved_full_window_size: Vec2,
     quitting_for_real: bool,
 
     bg_tx: Sender<BgMessage>,
@@ -263,6 +268,9 @@ impl SimpleAppManagerApp {
             tray_fallback_reason,
             last_tray_snapshot: None,
             window_visible: true,
+            quick_list_mode: false,
+            quick_list_state: QuickListState::default(),
+            saved_full_window_size: egui::vec2(1040.0, 720.0),
             quitting_for_real: false,
             bg_tx,
             bg_rx,
@@ -456,6 +464,7 @@ impl SimpleAppManagerApp {
         let snapshot = TrayStateSnapshot {
             language: self.lang,
             window_visible: self.window_visible,
+            quick_list_open: self.quick_list_mode,
             running_apps: running_items,
         };
 
@@ -542,10 +551,77 @@ impl SimpleAppManagerApp {
         }
     }
 
-    fn stop_all_running(&mut self, ctx: &egui::Context) {
-        let ids: Vec<String> = self.running_states.keys().cloned().collect();
-        for id in ids {
-            self.stop_app_by_id(&id, false, ctx);
+    fn run_sequence_by_id(&mut self, seq_id: &str, ctx: &egui::Context) {
+        if self.running_sequences.contains_key(seq_id) {
+            return;
+        }
+        let Some(seq) = self.sequences.iter().find(|s| s.id == seq_id).cloned() else {
+            return;
+        };
+        let total = seq.steps.len().max(1);
+        self.running_sequences.insert(
+            seq.id.clone(),
+            seq_step_progress_text(self.lang, 1, total, &seq.name),
+        );
+        let apps = self.apps.clone();
+        let runners = self.runners.clone();
+        let pm = Arc::clone(&self.process_manager);
+        let enriched = build_enriched_path();
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+        let seq_id_owned = seq.id.clone();
+        let seq_id_prog = seq.id.clone();
+        let tx_prog = tx.clone();
+        let ctx_prog = ctx_clone.clone();
+        let name = seq.name.clone();
+
+        self.bump_fast_poll();
+        thread::spawn(move || {
+            let result = execute_sequence(
+                &seq,
+                &apps,
+                &runners,
+                &enriched,
+                &pm,
+                move |step_idx, total_steps, label| {
+                    let _ = tx_prog.send(BgMessage::SequenceProgress {
+                        seq_id: seq_id_prog.clone(),
+                        step_idx,
+                        total: total_steps,
+                        label,
+                    });
+                    ctx_prog.request_repaint();
+                },
+            );
+            let _ = tx.send(BgMessage::SequenceFinished {
+                seq_id: seq_id_owned,
+                name,
+                result,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn stop_sequence_by_id(&mut self, seq_id: &str, ctx: &egui::Context) {
+        let step_ids: Vec<String> = self
+            .sequences
+            .iter()
+            .find(|s| s.id == seq_id)
+            .map(|seq| {
+                seq.steps
+                    .iter()
+                    .rev()
+                    .filter_map(|st| match &st.target {
+                        SequenceStepTarget::ManagedApp { app_id, .. } => Some(app_id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for app_id in step_ids {
+            if self.running_states.contains_key(&app_id) {
+                self.stop_app_by_id(&app_id, false, ctx);
+            }
         }
     }
 
@@ -970,31 +1046,82 @@ impl SimpleAppManagerApp {
         self.trigger_immediate_process_refresh(ctx);
     }
 
+    fn enter_quick_list(&mut self, ctx: &egui::Context) {
+        if !self.pefl_approved {
+            self.on_window_shown(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.sync_tray();
+            return;
+        }
+        if self.window_visible && !self.quick_list_mode {
+            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                self.saved_full_window_size = rect.size();
+            }
+        }
+        self.quick_list_mode = true;
+        self.quick_list_state.search.clear();
+        self.quick_list_state.focus_search = true;
+        self.on_window_shown(ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+            360.0, 420.0,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 560.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.sync_tray();
+    }
+
+    fn exit_quick_list_to_full(&mut self, ctx: &egui::Context) {
+        self.quick_list_mode = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+            720.0, 500.0,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            self.saved_full_window_size.x.max(720.0),
+            self.saved_full_window_size.y.max(500.0),
+        )));
+        self.on_window_shown(ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.sync_tray();
+    }
+
+    fn hide_window_to_tray(&mut self, ctx: &egui::Context) {
+        if self.window_visible && !self.quick_list_mode {
+            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                self.saved_full_window_size = rect.size();
+            }
+        }
+        self.quick_list_mode = false;
+        self.on_window_hidden_to_tray();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.sync_tray();
+    }
+
     fn drain_tray_events(&mut self, ctx: &egui::Context) {
         let events: Vec<TrayEvent> = self.tray_rx.try_iter().collect();
         for ev in events {
             match ev {
                 TrayEvent::ShowWindow => {
-                    self.on_window_shown(ctx);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    self.sync_tray();
+                    self.exit_quick_list_to_full(ctx);
                 }
                 TrayEvent::HideWindow => {
-                    self.on_window_hidden_to_tray();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    self.sync_tray();
+                    self.hide_window_to_tray(ctx);
                 }
                 TrayEvent::ToggleWindow => {
-                    let next_visible = !self.window_visible;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(next_visible));
-                    if next_visible {
-                        self.on_window_shown(ctx);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if self.window_visible && !self.quick_list_mode {
+                        self.hide_window_to_tray(ctx);
                     } else {
-                        self.on_window_hidden_to_tray();
+                        self.exit_quick_list_to_full(ctx);
                     }
-                    self.sync_tray();
+                }
+                TrayEvent::ToggleQuickList => {
+                    if self.window_visible && self.quick_list_mode {
+                        self.hide_window_to_tray(ctx);
+                    } else {
+                        self.enter_quick_list(ctx);
+                    }
                 }
                 TrayEvent::Rescan => {
                     self.start_background_scan(ctx);
@@ -1006,9 +1133,6 @@ impl SimpleAppManagerApp {
                 }
                 TrayEvent::StopApp(id) => {
                     self.stop_app_by_id(&id, false, ctx);
-                }
-                TrayEvent::StopAll => {
-                    self.stop_all_running(ctx);
                 }
                 TrayEvent::Quit => {
                     self.quitting_for_real = true;
@@ -1026,11 +1150,12 @@ impl SimpleAppManagerApp {
         if !close_requested || self.quitting_for_real {
             return;
         }
-        if self.config.close_to_tray && self.tray.is_some() && self.pefl_approved {
+        if (self.config.close_to_tray || self.quick_list_mode)
+            && self.tray.is_some()
+            && self.pefl_approved
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.on_window_hidden_to_tray();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.sync_tray();
+            self.hide_window_to_tray(ctx);
         } else if let Some(tray) = &mut self.tray {
             tray.shutdown();
         }
@@ -1721,6 +1846,49 @@ impl eframe::App for SimpleAppManagerApp {
             return;
         }
 
+        if self.quick_list_mode {
+            let toast_owned = self
+                .toast
+                .as_ref()
+                .filter(|t| t.created_at.elapsed() <= Duration::from_secs(9))
+                .map(|t| (t.text.clone(), matches!(t.level, ToastLevel::Error)));
+            if toast_owned.is_none() {
+                self.toast = None;
+            }
+            let act = show_quick_list_view(
+                ctx,
+                self.lang,
+                &self.apps,
+                &self.running_states,
+                &self.sequences,
+                &self.running_sequences,
+                toast_owned.as_ref().map(|(s, e)| (s.as_str(), *e)),
+                &mut self.icon_cache,
+                &mut self.quick_list_state,
+            );
+            match act {
+                QuickListAction::None => {}
+                QuickListAction::LaunchApp(id) => self.launch_app_by_id(&id, ctx),
+                QuickListAction::StopApp(id) => self.stop_app_by_id(&id, false, ctx),
+                QuickListAction::OpenUrl(url) => {
+                    if let Err(e) = open_url_in_browser(&url) {
+                        self.set_toast(e, ToastLevel::Error);
+                    }
+                }
+                QuickListAction::RunSequence(seq_id) => self.run_sequence_by_id(&seq_id, ctx),
+                QuickListAction::StopSequence(seq_id) => self.stop_sequence_by_id(&seq_id, ctx),
+                QuickListAction::OpenFullWindow => self.exit_quick_list_to_full(ctx),
+                QuickListAction::HideToTray => {
+                    if self.tray.is_some() {
+                        self.hide_window_to_tray(ctx);
+                    } else {
+                        self.exit_quick_list_to_full(ctx);
+                    }
+                }
+            }
+            return;
+        }
+
         let lang = self.lang;
 
         // Top Navigation Bar
@@ -2097,77 +2265,10 @@ impl eframe::App for SimpleAppManagerApp {
                             }
                         }
                         TerminalTabAction::RunSequence(seq_id) => {
-                            if !self.running_sequences.contains_key(&seq_id) {
-                                if let Some(seq) =
-                                    self.sequences.iter().find(|s| s.id == seq_id).cloned()
-                                {
-                                    let total = seq.steps.len().max(1);
-                                    self.running_sequences.insert(
-                                        seq.id.clone(),
-                                        seq_step_progress_text(lang, 1, total, &seq.name),
-                                    );
-                                    let apps = self.apps.clone();
-                                    let runners = self.runners.clone();
-                                    let pm = Arc::clone(&self.process_manager);
-                                    let enriched = build_enriched_path();
-                                    let tx = self.bg_tx.clone();
-                                    let ctx_clone = ctx.clone();
-                                    let seq_id_prog = seq.id.clone();
-                                    let tx_prog = tx.clone();
-                                    let ctx_prog = ctx_clone.clone();
-                                    let name = seq.name.clone();
-
-                                    self.bump_fast_poll();
-                                    thread::spawn(move || {
-                                        let result = execute_sequence(
-                                            &seq,
-                                            &apps,
-                                            &runners,
-                                            &enriched,
-                                            &pm,
-                                            move |step_idx, total_steps, label| {
-                                                let _ = tx_prog.send(BgMessage::SequenceProgress {
-                                                    seq_id: seq_id_prog.clone(),
-                                                    step_idx,
-                                                    total: total_steps,
-                                                    label,
-                                                });
-                                                ctx_prog.request_repaint();
-                                            },
-                                        );
-                                        let _ = tx.send(BgMessage::SequenceFinished {
-                                            seq_id,
-                                            name,
-                                            result,
-                                        });
-                                        ctx_clone.request_repaint();
-                                    });
-                                }
-                            }
+                            self.run_sequence_by_id(&seq_id, ctx);
                         }
                         TerminalTabAction::StopSequence(seq_id) => {
-                            let step_ids: Vec<String> = self
-                                .sequences
-                                .iter()
-                                .find(|s| s.id == seq_id)
-                                .map(|seq| {
-                                    seq.steps
-                                        .iter()
-                                        .rev()
-                                        .filter_map(|st| match &st.target {
-                                            SequenceStepTarget::ManagedApp { app_id, .. } => {
-                                                Some(app_id.clone())
-                                            }
-                                            _ => None,
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            for app_id in step_ids {
-                                if self.running_states.contains_key(&app_id) {
-                                    self.stop_app_by_id(&app_id, false, ctx);
-                                }
-                            }
+                            self.stop_sequence_by_id(&seq_id, ctx);
                         }
                         TerminalTabAction::CreateSequenceLauncher(seq_id) => {
                             let apps_snapshot = self.apps.clone();

@@ -57,7 +57,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(t(lang, TextKey::AppTitle))
             .with_inner_size([1040.0, 720.0])
-            .with_min_inner_size([720.0, 500.0])
+            .with_min_inner_size([360.0, 420.0])
             .with_icon(Arc::new(window_icon_data())),
         depth_buffer: 0,
         stencil_buffer: 0,
@@ -73,6 +73,7 @@ fn main() -> eframe::Result<()> {
                 TrayStateSnapshot {
                     language: lang,
                     window_visible: true,
+                    quick_list_open: false,
                     running_apps: Vec::new(),
                 },
                 cc.egui_ctx.clone(),

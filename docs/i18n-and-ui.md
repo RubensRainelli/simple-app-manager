@@ -23,8 +23,9 @@ Every user-facing string across the main window, modals, error banners, PEFL EUL
 ### Linux (`ksni` StatusNotifierItem over D-Bus)
 - Implements `ksni::Tray` using `blocking` + `async-io` features (no Tokio runtime required).
 - Converts generated 32×32 RGBA icon pixels into **ARGB32 big-endian** (`rgba_to_argb_be`) as required by the KDE/Freedesktop StatusNotifierItem D-Bus specification.
-- Exposes localized actions: **Show/Hide Window**, **Rescan Apps**, dynamic **Running Apps** submenu (with **Open in Browser** and **Stop** per running app), **Stop All Running Apps**, and **Quit**.
+- **Left-click (`activate`):** Opens/hides the compact searchable **Quick App List / Lista App Rapida** window (`src/ui/quick_list.rs`) with 1-click launch, open-in-browser, stop, and sequential launcher controls.
+- **Right-click context menu:** Exposes **Show/Hide Full Window**, **Quick App List / Hide Quick App List**, **Rescan Apps**, dynamic **Running Apps** submenu (with **Open in Browser** and **Stop** per running app), and **Quit**.
 - **Graceful Fallback:** If D-Bus or `org.kde.StatusNotifierWatcher` is unavailable (e.g., minimalist window managers or headless tests), `TrayHandle::spawn` logs a warning, returns `(None, rx, Some(reason))`, displays an informational banner, and automatically disables minimize-on-close so closing the window never leaves a hidden unreachable process.
 
 ### Windows & macOS (`tray-icon`)
-- On Windows (notification area) and macOS (Menu Bar), spawns a native tray icon and localized context menu, rebuilding the menu cleanly whenever running apps or language settings change and forwarding menu actions via `mpsc` + `egui::Context::request_repaint()` (plus left-click window toggle on Windows).
+- On Windows (notification area) and macOS (Menu Bar), spawns a native tray icon with `.with_menu_on_left_click(false)`: right-clicking opens the localized context menu and left-clicking toggles the compact **Quick App List** window via `TrayIconEvent::Click` -> `egui::Context::request_repaint()`.

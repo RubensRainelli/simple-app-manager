@@ -24,10 +24,10 @@ pub enum TrayEvent {
     ShowWindow,
     HideWindow,
     ToggleWindow,
+    ToggleQuickList,
     Rescan,
     OpenBrowser(String),
     StopApp(String),
-    StopAll,
     Quit,
 }
 
@@ -42,6 +42,7 @@ pub struct TrayRunningItem {
 pub struct TrayStateSnapshot {
     pub language: Language,
     pub window_visible: bool,
+    pub quick_list_open: bool,
     pub running_apps: Vec<TrayRunningItem>,
 }
 
@@ -50,6 +51,7 @@ impl Default for TrayStateSnapshot {
         Self {
             language: Language::En,
             window_visible: true,
+            quick_list_open: false,
             running_apps: Vec::new(),
         }
     }
@@ -231,15 +233,20 @@ mod linux_impl {
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
-            self.emit(TrayEvent::ToggleWindow);
+            self.emit(TrayEvent::ToggleQuickList);
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
             let lang = self.state.language;
-            let toggle_label = if self.state.window_visible {
+            let toggle_label = if self.state.window_visible && !self.state.quick_list_open {
                 t(lang, TextKey::TrayHideWindow)
             } else {
                 t(lang, TextKey::TrayShowWindow)
+            };
+            let quick_label = if self.state.window_visible && self.state.quick_list_open {
+                t(lang, TextKey::TrayHideQuickList)
+            } else {
+                t(lang, TextKey::TrayQuickList)
             };
 
             let mut items: Vec<MenuItem<Self>> = Vec::new();
@@ -248,6 +255,17 @@ mod linux_impl {
                     label: toggle_label.to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.emit(TrayEvent::ToggleWindow);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+
+            items.push(
+                StandardItem {
+                    label: quick_label.to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.emit(TrayEvent::ToggleQuickList);
                     }),
                     ..Default::default()
                 }
@@ -326,17 +344,6 @@ mod linux_impl {
                     }
                     .into(),
                 );
-
-                items.push(
-                    StandardItem {
-                        label: t(lang, TextKey::TrayStopAll).to_string(),
-                        activate: Box::new(|this: &mut Self| {
-                            this.emit(TrayEvent::StopAll);
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
             }
 
             items.push(MenuItem::Separator);
@@ -401,9 +408,9 @@ mod native_tray_impl {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-    #[cfg(target_os = "windows")]
-    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+    use tray_icon::{
+        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    };
 
     pub struct NativeTrayHandle {
         tray: Option<TrayIcon>,
@@ -425,6 +432,7 @@ mod native_tray_impl {
 
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false)
                 .with_tooltip(tray_tooltip(initial.language, initial.running_apps.len()))
                 .with_icon(icon)
                 .build()
@@ -446,7 +454,6 @@ mod native_tray_impl {
                 }
             });
 
-            #[cfg(target_os = "windows")]
             std::thread::spawn(move || {
                 let icon_rx = TrayIconEvent::receiver();
                 while let Ok(ev) = icon_rx.recv() {
@@ -456,16 +463,13 @@ mod native_tray_impl {
                         ..
                     } = ev
                     {
-                        if tx.send(TrayEvent::ToggleWindow).is_err() {
+                        if tx.send(TrayEvent::ToggleQuickList).is_err() {
                             break;
                         }
                         egui_ctx.request_repaint();
                     }
                 }
             });
-
-            #[cfg(target_os = "macos")]
-            let _ = (tx, egui_ctx);
 
             Ok(Self {
                 tray: Some(tray),
@@ -503,7 +507,7 @@ mod native_tray_impl {
         let menu = Menu::new();
         let mut map = HashMap::new();
 
-        let toggle_label = if snapshot.window_visible {
+        let toggle_label = if snapshot.window_visible && !snapshot.quick_list_open {
             t(lang, TextKey::TrayHideWindow)
         } else {
             t(lang, TextKey::TrayShowWindow)
@@ -511,6 +515,15 @@ mod native_tray_impl {
         let toggle_item = MenuItem::new(toggle_label, true, None);
         map.insert(toggle_item.id().clone(), TrayEvent::ToggleWindow);
         let _ = menu.append(&toggle_item);
+
+        let quick_label = if snapshot.window_visible && snapshot.quick_list_open {
+            t(lang, TextKey::TrayHideQuickList)
+        } else {
+            t(lang, TextKey::TrayQuickList)
+        };
+        let quick_item = MenuItem::new(quick_label, true, None);
+        map.insert(quick_item.id().clone(), TrayEvent::ToggleQuickList);
+        let _ = menu.append(&quick_item);
 
         let rescan_item = MenuItem::new(t(lang, TextKey::TrayRescan), true, None);
         map.insert(rescan_item.id().clone(), TrayEvent::Rescan);
@@ -546,10 +559,6 @@ mod native_tray_impl {
                 let _ = running_sub.append(&app_sub);
             }
             let _ = menu.append(&running_sub);
-
-            let stop_all = MenuItem::new(t(lang, TextKey::TrayStopAll), true, None);
-            map.insert(stop_all.id().clone(), TrayEvent::StopAll);
-            let _ = menu.append(&stop_all);
         }
 
         let _ = menu.append(&PredefinedMenuItem::separator());

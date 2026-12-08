@@ -269,16 +269,24 @@ pub enum TextKey {
     AboutAcceptanceStatus,
     AboutReaffirmLicense,
 
-    // System Tray
+    // System Tray & Quick App List
     TrayShowWindow,
     TrayHideWindow,
+    TrayQuickList,
+    TrayHideQuickList,
     TrayRunningSubmenu,
     TrayNoRunningApps,
     TrayOpenInBrowser,
     TrayStopApp,
     TrayRescan,
-    TrayStopAll,
     TrayQuit,
+
+    QuickListTitle,
+    QuickListSearchPlaceholder,
+    QuickListOpenFull,
+    QuickListSectionSequences,
+    QuickListSectionApps,
+    QuickListEmpty,
 
     // Toasts / Feedback
     ErrPackageRequired,
@@ -688,6 +696,10 @@ pub fn t(lang: Language, key: TextKey) -> &'static str {
         (Language::It, TextKey::TrayShowWindow) => "Mostra Simple App Manager",
         (Language::En, TextKey::TrayHideWindow) => "Hide Window",
         (Language::It, TextKey::TrayHideWindow) => "Nascondi Finestra",
+        (Language::En, TextKey::TrayQuickList) => "Quick App List",
+        (Language::It, TextKey::TrayQuickList) => "Lista App Rapida",
+        (Language::En, TextKey::TrayHideQuickList) => "Hide Quick App List",
+        (Language::It, TextKey::TrayHideQuickList) => "Nascondi Lista Rapida",
         (Language::En, TextKey::TrayRunningSubmenu) => "Running Apps",
         (Language::It, TextKey::TrayRunningSubmenu) => "App in Esecuzione",
         (Language::En, TextKey::TrayNoRunningApps) => "No apps currently running",
@@ -698,10 +710,21 @@ pub fn t(lang: Language, key: TextKey) -> &'static str {
         (Language::It, TextKey::TrayStopApp) => "Arresta",
         (Language::En, TextKey::TrayRescan) => "Rescan Apps",
         (Language::It, TextKey::TrayRescan) => "Aggiorna Lista App",
-        (Language::En, TextKey::TrayStopAll) => "Stop All Running Apps",
-        (Language::It, TextKey::TrayStopAll) => "Arresta Tutte le App",
         (Language::En, TextKey::TrayQuit) => "Quit Simple App Manager",
         (Language::It, TextKey::TrayQuit) => "Esci da Simple App Manager",
+
+        (Language::En, TextKey::QuickListTitle) => "Quick App List",
+        (Language::It, TextKey::QuickListTitle) => "Lista App Rapida",
+        (Language::En, TextKey::QuickListSearchPlaceholder) => "Search apps, CLI tools, or sequences...",
+        (Language::It, TextKey::QuickListSearchPlaceholder) => "Cerca app, CLI o sequenze...",
+        (Language::En, TextKey::QuickListOpenFull) => "Full Window",
+        (Language::It, TextKey::QuickListOpenFull) => "Finestra completa",
+        (Language::En, TextKey::QuickListSectionSequences) => "Sequential Launchers",
+        (Language::It, TextKey::QuickListSectionSequences) => "Launcher Sequenziali",
+        (Language::En, TextKey::QuickListSectionApps) => "Apps & Terminal",
+        (Language::It, TextKey::QuickListSectionApps) => "App e Terminale",
+        (Language::En, TextKey::QuickListEmpty) => "No apps found.",
+        (Language::It, TextKey::QuickListEmpty) => "Nessuna app trovata.",
 
         (Language::En, TextKey::ErrPackageRequired) => "Please enter a package name.",
         (Language::It, TextKey::ErrPackageRequired) => "Inserisci il nome del pacchetto.",
@@ -924,7 +947,15 @@ mod tests {
             TextKey::PeflBtnAccept,
             TextKey::PeflBtnDeclineExit,
             TextKey::TrayShowWindow,
+            TextKey::TrayQuickList,
+            TextKey::TrayHideQuickList,
             TextKey::TrayQuit,
+            TextKey::QuickListTitle,
+            TextKey::QuickListSearchPlaceholder,
+            TextKey::QuickListOpenFull,
+            TextKey::QuickListSectionSequences,
+            TextKey::QuickListSectionApps,
+            TextKey::QuickListEmpty,
         ];
         for key in keys {
             assert!(!t(Language::En, key).is_empty());
