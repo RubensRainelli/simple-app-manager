@@ -4,3 +4,8 @@ theme: jekyll-theme-minimal
 markdown: kramdown
 show_downloads: false
 repository: RubensRainelli/simple-app-manager
+plugins:
+  - jekyll-relative-links
+relative_links:
+  enabled: true
+  collections: true
