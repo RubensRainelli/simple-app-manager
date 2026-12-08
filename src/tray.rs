@@ -114,9 +114,9 @@ pub fn rgba_to_argb_be(rgba: &[u8]) -> Vec<u8> {
 pub struct TrayHandle {
     #[cfg(target_os = "linux")]
     inner: linux_impl::LinuxTrayHandle,
-    #[cfg(target_os = "windows")]
-    inner: windows_impl::WindowsTrayHandle,
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    inner: native_tray_impl::NativeTrayHandle,
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     _unsupported: (),
 }
 
@@ -139,18 +139,18 @@ impl TrayHandle {
             }
         }
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            match windows_impl::WindowsTrayHandle::spawn(initial, tx, egui_ctx) {
+            match native_tray_impl::NativeTrayHandle::spawn(initial, tx, egui_ctx) {
                 Ok(inner) => (Some(Self { inner }), rx, None),
                 Err(err) => {
-                    log::warn!("System tray unavailable (Windows fallback active): {err}");
+                    log::warn!("System tray unavailable (native fallback active): {err}");
                     (None, rx, Some(err))
                 }
             }
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             let _ = (initial, tx, egui_ctx);
             (
@@ -166,11 +166,11 @@ impl TrayHandle {
         {
             self.inner.update(snapshot);
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.inner.update(snapshot);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             let _ = snapshot;
         }
@@ -181,7 +181,7 @@ impl TrayHandle {
         {
             self.inner.shutdown();
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.inner.shutdown();
         }
@@ -395,23 +395,23 @@ mod linux_impl {
     }
 }
 
-#[cfg(target_os = "windows")]
-mod windows_impl {
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod native_tray_impl {
     use super::*;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-    use tray_icon::{
-        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    };
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+    #[cfg(target_os = "windows")]
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
-    pub struct WindowsTrayHandle {
+    pub struct NativeTrayHandle {
         tray: Option<TrayIcon>,
         action_map: Arc<Mutex<HashMap<MenuId, TrayEvent>>>,
         last_snapshot: Option<TrayStateSnapshot>,
     }
 
-    impl WindowsTrayHandle {
+    impl NativeTrayHandle {
         pub fn spawn(
             initial: TrayStateSnapshot,
             tx: Sender<TrayEvent>,
@@ -419,16 +419,16 @@ mod windows_impl {
         ) -> Result<Self, String> {
             let (rgba, w, h) = generate_tray_icon_rgba();
             let icon = Icon::from_rgba(rgba, w, h)
-                .map_err(|e| format!("Failed creating Windows tray icon: {e}"))?;
+                .map_err(|e| format!("Failed creating native tray icon: {e}"))?;
             let action_map = Arc::new(Mutex::new(HashMap::new()));
-            let menu = build_windows_menu(&initial, &action_map)?;
+            let menu = build_native_menu(&initial, &action_map)?;
 
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip(tray_tooltip(initial.language, initial.running_apps.len()))
                 .with_icon(icon)
                 .build()
-                .map_err(|e| format!("Failed creating Windows TrayIcon: {e}"))?;
+                .map_err(|e| format!("Failed creating native TrayIcon: {e}"))?;
 
             let map_clone = Arc::clone(&action_map);
             let tx_menu = tx.clone();
@@ -446,6 +446,7 @@ mod windows_impl {
                 }
             });
 
+            #[cfg(target_os = "windows")]
             std::thread::spawn(move || {
                 let icon_rx = TrayIconEvent::receiver();
                 while let Ok(ev) = icon_rx.recv() {
@@ -463,6 +464,9 @@ mod windows_impl {
                 }
             });
 
+            #[cfg(target_os = "macos")]
+            let _ = (tx, egui_ctx);
+
             Ok(Self {
                 tray: Some(tray),
                 action_map,
@@ -475,7 +479,7 @@ mod windows_impl {
                 return;
             }
             if let Some(tray) = &self.tray {
-                if let Ok(menu) = build_windows_menu(&snapshot, &self.action_map) {
+                if let Ok(menu) = build_native_menu(&snapshot, &self.action_map) {
                     tray.set_menu(Some(Box::new(menu)));
                     let _ = tray.set_tooltip(Some(tray_tooltip(
                         snapshot.language,
@@ -491,7 +495,7 @@ mod windows_impl {
         }
     }
 
-    fn build_windows_menu(
+    fn build_native_menu(
         snapshot: &TrayStateSnapshot,
         action_map: &Arc<Mutex<HashMap<MenuId, TrayEvent>>>,
     ) -> Result<Menu, String> {

@@ -193,6 +193,8 @@ pub struct LauncherInfo {
     #[serde(default)]
     pub windows_lnk: Option<PathBuf>,
     #[serde(default)]
+    pub macos_app_bundle: Option<PathBuf>,
+    #[serde(default)]
     pub icon_path: Option<PathBuf>,
     #[serde(default)]
     pub categories: Vec<String>,

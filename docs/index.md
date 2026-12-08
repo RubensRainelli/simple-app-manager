@@ -15,11 +15,11 @@
 
 ### Quick Links
 - **[User Guide (README)](https://github.com/RubensRainelli/simple-app-manager#english)** — Plain-language installation and everyday usage.
-- **[Latest Releases](https://github.com/RubensRainelli/simple-app-manager/releases)** — Pre-built Linux & Windows binaries.
+- **[Latest Releases](https://github.com/RubensRainelli/simple-app-manager/releases)** — Pre-built Linux (`AppImage` & `tar.gz`), Windows (`zip`), and macOS Universal (`dmg` & `tar.gz`) binaries.
 - **[Architecture (`architecture.md`)](architecture.md)** — Modular Rust crate structure, threading model, and PEFL Clause 3 enforcement.
-- **[Launchers & Runners (`launchers-and-runners.md`)](launchers-and-runners.md)** — Version manager discovery (`nvm`, `fnm`, `volta`, `bun`, `pnpm`), `_npx` & `package.json` scanning, Linux `.desktop` + wrapper scripts, Windows `.lnk` + silent VBScript wrappers.
-- **[Process & Port Detection (`process-and-port-detection.md`)](process-and-port-detection.md)** — Process tree tracking, Linux `/proc` socket-inode matching, Windows TCP listener API, and Stop vs Force Kill.
-- **[Localization & UI (`i18n-and-ui.md`)](i18n-and-ui.md)** — Compile-time EN/IT localization, OS locale auto-detection, and cross-platform System Tray (`ksni` / `tray-icon`) with graceful fallback.
+- **[Launchers & Runners (`launchers-and-runners.md`)](launchers-and-runners.md)** — Version manager discovery (`nvm`, `fnm`, `volta`, `bun`, `pnpm`, Homebrew), `_npx` & `package.json` scanning, Linux `.desktop`, Windows `.lnk`, and macOS `.app` bundles.
+- **[Process & Port Detection (`process-and-port-detection.md`)](process-and-port-detection.md)** — Process tree tracking, Linux `/proc` socket-inode matching, Windows & macOS `listeners` API, and Stop vs Force Kill.
+- **[Localization & UI (`i18n-and-ui.md`)](i18n-and-ui.md)** — Compile-time EN/IT localization, OS locale auto-detection, and cross-platform System Tray / Menu Bar (`ksni` / `tray-icon`) with graceful fallback.
 - **[Contributing & CI/CD (`contributing-and-ci.md`)](contributing-and-ci.md)** — Local checks, test suite coverage, and GitHub Actions workflows.
 
 ---
@@ -32,9 +32,9 @@
 
 ### Collegamenti Rapidi
 - **[Guida Utente (README)](https://github.com/RubensRainelli/simple-app-manager#italiano)** — Installazione e uso quotidiano spiegati in modo semplice.
-- **[Ultime Release](https://github.com/RubensRainelli/simple-app-manager/releases)** — Pacchetti precompilati per Linux e Windows.
+- **[Ultime Release](https://github.com/RubensRainelli/simple-app-manager/releases)** — Pacchetti precompilati per Linux (`AppImage` e `tar.gz`), Windows (`zip`) e macOS Universal (`dmg` e `tar.gz`).
 - **[Architettura (`architecture.md`)](architecture.md)** — Moduli Rust, thread di scansione/polling e applicazione della Clausola 3 PEFL.
-- **[Launcher e Runner JS (`launchers-and-runners.md`)](launchers-and-runners.md)** — Ricerca di `nvm`, `fnm`, `volta`, `bun`, `pnpm`, scansione `_npx` e `package.json`, `.desktop` Linux e `.lnk` silenziosi su Windows.
-- **[Processi e Porte (`process-and-port-detection.md`)](process-and-port-detection.md)** — Albero dei processi, mapping socket Linux `/proc` e API Windows, `Stop` vs `Force Kill`.
-- **[Multilingua e Interfaccia (`i18n-and-ui.md`)](i18n-and-ui.md)** — Localizzazione EN/IT, rilevamento lingua OS e System Tray con fallback sicuro.
+- **[Launcher e Runner JS (`launchers-and-runners.md`)](launchers-and-runners.md)** — Ricerca di `nvm`, `fnm`, `volta`, `bun`, `pnpm`, Homebrew, scansione `_npx` e `package.json`, `.desktop` Linux, `.lnk` Windows e bundle `.app` macOS.
+- **[Processi e Porte (`process-and-port-detection.md`)](process-and-port-detection.md)** — Albero dei processi, mapping socket Linux `/proc`, API `listeners` Windows/macOS, `Stop` vs `Force Kill`.
+- **[Multilingua e Interfaccia (`i18n-and-ui.md`)](i18n-and-ui.md)** — Localizzazione EN/IT, rilevamento lingua OS e System Tray / Barra dei Menu con fallback sicuro.
 - **[Contribuire e CI/CD (`contributing-and-ci.md`)](contributing-and-ci.md)** — Test locali, regole PEFL e pipeline GitHub Actions.

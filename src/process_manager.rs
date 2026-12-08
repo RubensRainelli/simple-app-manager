@@ -450,7 +450,7 @@ pub fn detect_listening_ports_for_pids(pids: &[u32]) -> Vec<u16> {
     sorted
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn detect_listening_ports_for_pids(pids: &[u32]) -> Vec<u16> {
     let pid_set: HashSet<u32> = pids.iter().copied().collect();
     let Ok(all_listeners) = listeners::get_all() else {
@@ -470,7 +470,7 @@ pub fn detect_listening_ports_for_pids(pids: &[u32]) -> Vec<u16> {
     sorted
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn detect_listening_ports_for_pids(_pids: &[u32]) -> Vec<u16> {
     Vec::new()
 }

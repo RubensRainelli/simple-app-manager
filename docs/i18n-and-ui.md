@@ -26,5 +26,5 @@ Every user-facing string across the main window, modals, error banners, PEFL EUL
 - Exposes localized actions: **Show/Hide Window**, **Rescan Apps**, dynamic **Running Apps** submenu (with **Open in Browser** and **Stop** per running app), **Stop All Running Apps**, and **Quit**.
 - **Graceful Fallback:** If D-Bus or `org.kde.StatusNotifierWatcher` is unavailable (e.g., minimalist window managers or headless tests), `TrayHandle::spawn` logs a warning, returns `(None, rx, Some(reason))`, displays an informational banner, and automatically disables minimize-on-close so closing the window never leaves a hidden unreachable process.
 
-### Windows (`tray-icon`)
-- Spawns a native Win32 notification-area icon and localized context menu, rebuilding the menu cleanly whenever running apps or language settings change and forwarding left-click toggles and menu selections via `mpsc` + `egui::Context::request_repaint()`.
+### Windows & macOS (`tray-icon`)
+- On Windows (notification area) and macOS (Menu Bar), spawns a native tray icon and localized context menu, rebuilding the menu cleanly whenever running apps or language settings change and forwarding menu actions via `mpsc` + `egui::Context::request_repaint()` (plus left-click window toggle on Windows).

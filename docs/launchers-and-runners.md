@@ -9,14 +9,15 @@ Desktop GUI sessions launched from a display manager or application launcher oft
 - **fnm:** `$FNM_DIR/node-versions/*/installation/bin`, `~/.local/share/fnm`, `~/.fnm`
 - **Volta:** `$VOLTA_HOME/bin`, `~/.volta/bin`, `%LOCALAPPDATA%\Volta\bin`
 - **Bun:** `$BUN_INSTALL/bin`, `~/.bun/bin`, `/usr/local/bun/bin`
-- **pnpm:** `$PNPM_HOME`, `~/.local/share/pnpm`, `%LOCALAPPDATA%\pnpm`
+- **pnpm:** `$PNPM_HOME`, `~/.local/share/pnpm`, `~/Library/pnpm`, `%LOCALAPPDATA%\pnpm`
+- **Homebrew (macOS):** `/opt/homebrew/bin` (Apple Silicon) and `/usr/local/bin` (Intel)
 
 These directories are merged into an enriched `PATH` string (`build_enriched_path()`) that is embedded directly into generated launcher scripts and child process environments.
 
 ### `package.json` & Cache Scanning
 - **`_npx` cache (`scan_npx_cache_dir`):** Inspects `$NPM_CONFIG_CACHE/_npx/*`, `~/.npm/_npx/*`, and platform cache directories, reading `dependencies` keys in each hash folder's `package.json` and resolving metadata/binaries from `node_modules/<pkg>/package.json`.
 - **Global JS packages (`scan_global_js_dir`):** Scans global `node_modules` (including `@scope/package` directories) and keeps packages exposing a `"bin"` string or object.
-- **AppImage folders (`scan_appimage_folders`):** Walks `~/Applications`, `~/AppImages`, `~/.local/bin`, `~/Downloads`, and user-configured folders up to depth 2, matching `.AppImage`/`.appimage` files and normalizing display titles (`clean_appimage_display_name`).
+- **AppImage folders (`scan_appimage_folders`, default on Linux):** Walks `~/Applications`, `~/AppImages`, `~/.local/bin`, `~/Downloads`, and user-configured folders up to depth 2, matching `.AppImage`/`.appimage` files and normalizing display titles (`clean_appimage_display_name`).
 
 ---
 
@@ -40,6 +41,11 @@ When creating a launcher with slug `<slug>`:
 1. **Batch runner (`%LOCALAPPDATA%\simple-app-manager\wrappers\sam-<slug>.cmd`):** Prepends discovered Node/Bun/pnpm paths and runs the target package or executable.
 2. **Silent VBS launcher (`%LOCALAPPDATA%\simple-app-manager\wrappers\sam-<slug>.vbs`):** Runs `WshShell.Run """<cmd>""", 0, False` so GUI/web tools launch cleanly with zero flashing console window (unless the user explicitly selects terminal mode).
 3. **Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\<Name>.lnk`):** Created natively in Rust using `mslnk` pointing to `C:\Windows\System32\wscript.exe //B //Nologo "<vbs_path>"` (or directly to `.cmd` if terminal mode is enabled).
+
+### macOS (`~/Applications/<Name>.app`)
+1. **Bundle layout (`~/Applications/<Name>.app/Contents/`):** Generates `Info.plist` (`CFBundleExecutable = sam-launcher`, `CFBundlePackageType = APPL`, unique bundle ID `it.rubensrainelli.simple-app-manager.<slug>`).
+2. **Executable (`Contents/MacOS/sam-launcher`, mode `0755`):** Exports the enriched `PATH` (including nvm/fnm/volta/bun/pnpm/Homebrew), writes `<pid_dir>/<slug>.pid`, and `exec`s the command silently—or opens `Terminal.app` via `osascript` when Terminal mode is selected.
+3. **Bundle Icon (`Contents/Resources/AppIcon.icns`):** Converts raster icons cleanly via macOS `sips` + `iconutil` so the app shows up cleanly in Finder, Spotlight, and Launchpad.
 
 ---
 

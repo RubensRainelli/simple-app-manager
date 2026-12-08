@@ -15,7 +15,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
@@ -33,6 +33,8 @@ pub struct LauncherPaths {
     pub linux_icons_dir: PathBuf,
     pub windows_start_menu_dir: PathBuf,
     pub windows_wrappers_dir: PathBuf,
+    pub macos_applications_dir: PathBuf,
+    pub macos_icons_dir: PathBuf,
     pub pid_dir: PathBuf,
 }
 
@@ -62,22 +64,33 @@ impl LauncherPaths {
             .map(|b| b.data_local_dir().join("simple-app-manager/wrappers"))
             .unwrap_or_else(|| home.join("AppData/Local/simple-app-manager/wrappers"));
 
+        let macos_applications_dir = home.join("Applications");
+        let macos_icons_dir = base
+            .as_ref()
+            .map(|b| b.data_local_dir().join("simple-app-manager/icons"))
+            .unwrap_or_else(|| home.join("Library/Application Support/simple-app-manager/icons"));
+
         Self {
             linux_bin_dir,
             linux_applications_dir,
             linux_icons_dir,
             windows_start_menu_dir,
             windows_wrappers_dir,
+            macos_applications_dir,
+            macos_icons_dir,
             pid_dir,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_dirs(
         linux_bin_dir: PathBuf,
         linux_applications_dir: PathBuf,
         linux_icons_dir: PathBuf,
         windows_start_menu_dir: PathBuf,
         windows_wrappers_dir: PathBuf,
+        macos_applications_dir: PathBuf,
+        macos_icons_dir: PathBuf,
         pid_dir: PathBuf,
     ) -> Self {
         Self {
@@ -86,6 +99,8 @@ impl LauncherPaths {
             linux_icons_dir,
             windows_start_menu_dir,
             windows_wrappers_dir,
+            macos_applications_dir,
+            macos_icons_dir,
             pid_dir,
         }
     }
@@ -117,6 +132,17 @@ impl LauncherPaths {
         self.windows_start_menu_dir
             .join(format!("{final_name}.lnk"))
     }
+
+    pub fn macos_app_bundle_for_name(&self, display_name: &str, slug: &str) -> PathBuf {
+        let safe = sanitize_macos_bundle_name(display_name);
+        let final_name = if safe.is_empty() {
+            format!("sam-{slug}")
+        } else {
+            safe
+        };
+        self.macos_applications_dir
+            .join(format!("{final_name}.app"))
+    }
 }
 
 fn sanitize_windows_shortcut_name(name: &str) -> String {
@@ -127,6 +153,18 @@ fn sanitize_windows_shortcut_name(name: &str) -> String {
         })
         .collect::<String>()
         .trim()
+        .to_string()
+}
+
+fn sanitize_macos_bundle_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '/' | ':' => '-',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .trim_start_matches('.')
         .to_string()
 }
 
@@ -325,6 +363,121 @@ pub fn render_windows_vbs(cmd_path: &Path) -> String {
     )
 }
 
+/// Escapes special XML characters for Apple `Info.plist` files.
+pub fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Renders an Apple `Contents/Info.plist` XML manifest for a native `.app` launcher bundle.
+pub fn render_macos_info_plist(app: &ManagedApp, slug: &str, has_icon: bool) -> String {
+    let escaped_name = xml_escape(app.name.trim());
+    let escaped_slug = xml_escape(slug);
+    let icon_entry = if has_icon {
+        "  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>\n"
+    } else {
+        ""
+    };
+
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+           <key>CFBundleName</key>\n\
+           <string>{escaped_name}</string>\n\
+           <key>CFBundleDisplayName</key>\n\
+           <string>{escaped_name}</string>\n\
+           <key>CFBundleIdentifier</key>\n\
+           <string>it.rubensrainelli.simple-app-manager.{escaped_slug}</string>\n\
+           <key>CFBundleVersion</key>\n\
+           <string>1.0</string>\n\
+           <key>CFBundleShortVersionString</key>\n\
+           <string>1.0</string>\n\
+           <key>CFBundleExecutable</key>\n\
+           <string>sam-launcher</string>\n\
+           <key>CFBundlePackageType</key>\n\
+           <string>APPL</string>\n\
+           <key>LSUIElement</key>\n\
+           <false/>\n\
+         {icon_entry}</dict>\n\
+         </plist>\n"
+    )
+}
+
+/// Renders the `Contents/MacOS/sam-launcher` script for a macOS `.app` bundle.
+pub fn render_macos_launcher_script(
+    app: &ManagedApp,
+    slug: &str,
+    enriched_path: &str,
+    pid_dir: &Path,
+    terminal: bool,
+) -> String {
+    if !terminal {
+        return render_linux_wrapper(app, slug, enriched_path, pid_dir);
+    }
+
+    let mut cmd_parts = vec![format!("export PATH={}", posix_shell_quote(enriched_path))];
+    cmd_parts.push(format!(
+        "mkdir -p {}",
+        posix_shell_quote(&pid_dir.to_string_lossy())
+    ));
+    if let Some(wd) = app.kind.working_dir() {
+        cmd_parts.push(format!(
+            "cd {} || exit 1",
+            posix_shell_quote(&wd.to_string_lossy())
+        ));
+    }
+
+    let run_cmd = match &app.kind {
+        AppKind::AppImage {
+            path, extra_args, ..
+        } => {
+            let mut parts = vec![posix_shell_quote(&path.to_string_lossy())];
+            for a in extra_args {
+                parts.push(posix_shell_quote(a));
+            }
+            parts.join(" ")
+        }
+        AppKind::JsRunner {
+            runner,
+            package,
+            version_spec,
+            extra_args,
+            ..
+        } => {
+            let mut parts = vec![posix_shell_quote(runner.executable_name())];
+            if *runner == JsRunnerKind::Npx {
+                parts.push("--yes".to_string());
+            }
+            parts.push(posix_shell_quote(&version_spec.format_package_arg(package)));
+            for a in extra_args {
+                parts.push(posix_shell_quote(a));
+            }
+            parts.join(" ")
+        }
+    };
+    cmd_parts.push(run_cmd);
+    let full_shell_cmd = cmd_parts.join("; ");
+    let applescript_escaped = full_shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+
+    format!(
+        "#!/bin/sh\n\
+         # Generated by Simple App Manager (PEFL v1.0)\n\
+         exec /usr/bin/osascript -e 'tell application \"Terminal\"' -e 'activate' -e \"do script \\\"{applescript_escaped}\\\"\" -e 'end tell'\n"
+    )
+}
+
 /// Generates a crisp 256x256 SVG fallback icon for apps that lack an embedded or custom icon.
 pub fn generate_fallback_svg_icon(app_name: &str, is_appimage: bool) -> String {
     let initials: String = app_name
@@ -509,7 +662,7 @@ fn detect_image_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// Creates or updates OS launcher artifacts (Linux wrapper + `.desktop` + icon, or Windows `.lnk` + `.cmd`/`.vbs`).
+/// Creates or updates OS launcher artifacts (Linux `.desktop` + wrapper, Windows `.lnk` + `.cmd`/`.vbs`, or macOS `.app` bundle).
 pub fn create_or_update_launcher(
     app: &mut ManagedApp,
     paths: &LauncherPaths,
@@ -519,7 +672,12 @@ pub fn create_or_update_launcher(
     custom_icon: Option<&Path>,
 ) -> Result<LauncherInfo, String> {
     let slug = slugify(&app.name);
-    let icon_path = prepare_launcher_icon(app, &slug, &paths.linux_icons_dir, custom_icon)?;
+    #[cfg(target_os = "macos")]
+    let icons_dir = &paths.macos_icons_dir;
+    #[cfg(not(target_os = "macos"))]
+    let icons_dir = &paths.linux_icons_dir;
+
+    let icon_path = prepare_launcher_icon(app, &slug, icons_dir, custom_icon)?;
     app.icon_path = Some(icon_path.clone());
 
     let mut info = LauncherInfo {
@@ -527,6 +685,7 @@ pub fn create_or_update_launcher(
         desktop_file: None,
         wrapper_script: None,
         windows_lnk: None,
+        macos_app_bundle: None,
         icon_path: Some(icon_path.clone()),
         categories: categories.clone(),
         terminal,
@@ -573,7 +732,38 @@ pub fn create_or_update_launcher(
         info.exists = true;
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let bundle_dir = paths.macos_app_bundle_for_name(&app.name, &slug);
+        let contents_dir = bundle_dir.join("Contents");
+        let macos_dir = contents_dir.join("MacOS");
+        let resources_dir = contents_dir.join("Resources");
+
+        fs::create_dir_all(&macos_dir)
+            .map_err(|e| format!("Failed creating macOS bundle {}: {e}", macos_dir.display()))?;
+        fs::create_dir_all(&resources_dir).map_err(|e| {
+            format!(
+                "Failed creating macOS Resources {}: {e}",
+                resources_dir.display()
+            )
+        })?;
+
+        let exec_path = macos_dir.join("sam-launcher");
+        let script =
+            render_macos_launcher_script(app, &slug, enriched_path, &paths.pid_dir, terminal);
+        atomic_write(&exec_path, script.as_bytes())?;
+        make_executable(&exec_path)?;
+
+        let has_icns = prepare_macos_bundle_icon(&icon_path, &slug, &resources_dir);
+        let plist = render_macos_info_plist(app, &slug, has_icns);
+        atomic_write(&contents_dir.join("Info.plist"), plist.as_bytes())?;
+
+        info.wrapper_script = Some(exec_path);
+        info.macos_app_bundle = Some(bundle_dir);
+        info.exists = true;
+    }
+
+    #[cfg(target_os = "linux")]
     {
         fs::create_dir_all(&paths.linux_bin_dir).map_err(|e| {
             format!(
@@ -610,6 +800,81 @@ pub fn create_or_update_launcher(
     Ok(info)
 }
 
+#[cfg(target_os = "macos")]
+fn prepare_macos_bundle_icon(icon_path: &Path, slug: &str, resources_dir: &Path) -> bool {
+    let dest_icns = resources_dir.join("AppIcon.icns");
+    if icon_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("icns"))
+        && fs::copy(icon_path, &dest_icns).is_ok()
+    {
+        return true;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("sam-icns-{slug}-{}", std::process::id()));
+    let iconset_dir = tmp_dir.join("AppIcon.iconset");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if fs::create_dir_all(&iconset_dir).is_err() {
+        return false;
+    }
+
+    let base_png = tmp_dir.join("base.png");
+    let has_base_png = if icon_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    {
+        fs::copy(icon_path, &base_png).is_ok()
+    } else if let Ok(img) = image::open(icon_path) {
+        img.save(&base_png).is_ok()
+    } else {
+        // Fallback crisp raster icon for SVG-only icons
+        let (rgba, w, h) = crate::tray::generate_tray_icon_rgba();
+        image::save_buffer(&base_png, &rgba, w, h, image::ColorType::Rgba8).is_ok()
+    };
+
+    let mut created = false;
+    if has_base_png {
+        for (size, name) in [
+            (16, "icon_16x16.png"),
+            (32, "icon_16x16@2x.png"),
+            (32, "icon_32x32.png"),
+            (64, "icon_32x32@2x.png"),
+            (128, "icon_128x128.png"),
+            (256, "icon_128x128@2x.png"),
+            (256, "icon_256x256.png"),
+            (512, "icon_256x256@2x.png"),
+        ] {
+            let _ = Command::new("sips")
+                .args(["-z", &size.to_string(), &size.to_string()])
+                .arg(&base_png)
+                .arg("--out")
+                .arg(iconset_dir.join(name))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if Command::new("iconutil")
+            .args(["-c", "icns"])
+            .arg(&iconset_dir)
+            .arg("-o")
+            .arg(&dest_icns)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success() && dest_icns.is_file())
+        {
+            created = true;
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    created
+}
+
 #[cfg(unix)]
 pub fn make_executable(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -626,7 +891,7 @@ pub fn make_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 fn refresh_linux_desktop_database(apps_dir: &Path) {
     let _ = Command::new("update-desktop-database")
         .arg(apps_dir)
@@ -653,8 +918,16 @@ pub fn remove_launcher(app: &mut ManagedApp, paths: &LauncherPaths) -> Result<()
                 let _ = fs::remove_file(maybe_file);
             }
         }
+        if let Some(bundle) = &info.macos_app_bundle {
+            if bundle.is_dir() {
+                let _ = fs::remove_dir_all(bundle);
+            }
+        }
         if let Some(icon) = &info.icon_path {
-            if icon.starts_with(&paths.linux_icons_dir) && icon.exists() {
+            if (icon.starts_with(&paths.linux_icons_dir)
+                || icon.starts_with(&paths.macos_icons_dir))
+                && icon.exists()
+            {
                 let _ = fs::remove_file(icon);
             }
         }
@@ -672,7 +945,12 @@ pub fn remove_launcher(app: &mut ManagedApp, paths: &LauncherPaths) -> Result<()
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    let macos_bundle = paths.macos_app_bundle_for_name(&app.name, &slug);
+    if macos_bundle.is_dir() {
+        let _ = fs::remove_dir_all(macos_bundle);
+    }
+
+    #[cfg(target_os = "linux")]
     refresh_linux_desktop_database(&paths.linux_applications_dir);
 
     app.launcher = None;
@@ -701,6 +979,7 @@ pub fn detect_existing_launcher(app: &ManagedApp, paths: &LauncherPaths) -> Opti
                 desktop_file: None,
                 wrapper_script: cmd.is_file().then_some(cmd),
                 windows_lnk: Some(lnk),
+                macos_app_bundle: None,
                 icon_path: app.icon_path.clone(),
                 categories: app
                     .launcher
@@ -714,7 +993,35 @@ pub fn detect_existing_launcher(app: &ManagedApp, paths: &LauncherPaths) -> Opti
         None
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = app
+            .launcher
+            .as_ref()
+            .and_then(|l| l.macos_app_bundle.clone())
+            .unwrap_or_else(|| paths.macos_app_bundle_for_name(&app.name, &slug));
+        let exec_path = bundle.join("Contents/MacOS/sam-launcher");
+        if exec_path.is_file() {
+            return Some(LauncherInfo {
+                slug,
+                desktop_file: None,
+                wrapper_script: Some(exec_path),
+                windows_lnk: None,
+                macos_app_bundle: Some(bundle),
+                icon_path: app.icon_path.clone(),
+                categories: app
+                    .launcher
+                    .as_ref()
+                    .map(|l| l.categories.clone())
+                    .unwrap_or_else(|| vec!["Utility".to_string()]),
+                terminal: app.launcher.as_ref().is_some_and(|l| l.terminal),
+                exists: true,
+            });
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
     {
         let desktop = app
             .launcher
@@ -732,6 +1039,7 @@ pub fn detect_existing_launcher(app: &ManagedApp, paths: &LauncherPaths) -> Opti
                 desktop_file: Some(desktop),
                 wrapper_script: wrapper.is_file().then_some(wrapper),
                 windows_lnk: None,
+                macos_app_bundle: None,
                 icon_path: app.icon_path.clone(),
                 categories: app
                     .launcher
@@ -742,6 +1050,12 @@ pub fn detect_existing_launcher(app: &ManagedApp, paths: &LauncherPaths) -> Opti
                 exists: true,
             });
         }
+        None
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (slug, paths);
         None
     }
 }
@@ -843,6 +1157,40 @@ mod tests {
     }
 
     #[test]
+    fn renders_macos_info_plist_and_launcher_script() {
+        let mut app = sample_js_app();
+        app.name = "My <App> & Tool".to_string();
+
+        let plist = render_macos_info_plist(&app, "my-app-tool", true);
+        assert!(plist.contains("<string>My &lt;App&gt; &amp; Tool</string>"));
+        assert!(plist.contains("<string>it.rubensrainelli.simple-app-manager.my-app-tool</string>"));
+        assert!(plist.contains("<string>sam-launcher</string>"));
+        assert!(plist.contains("<string>AppIcon</string>"));
+
+        let plist_no_icon = render_macos_info_plist(&app, "my-app-tool", false);
+        assert!(!plist_no_icon.contains("CFBundleIconFile"));
+
+        let silent_script = render_macos_launcher_script(
+            &app,
+            "my-app-tool",
+            "/opt/homebrew/bin:/usr/bin",
+            Path::new("/tmp/sam-pids"),
+            false,
+        );
+        assert!(silent_script.contains("exec npx --yes @mcp/inspector@latest --port 6274 \"$@\""));
+
+        let terminal_script = render_macos_launcher_script(
+            &app,
+            "my-app-tool",
+            "/opt/homebrew/bin:/usr/bin",
+            Path::new("/tmp/sam-pids"),
+            true,
+        );
+        assert!(terminal_script.contains("/usr/bin/osascript"));
+        assert!(terminal_script.contains("tell application \"Terminal\""));
+    }
+
+    #[test]
     fn full_launcher_create_detect_and_remove_lifecycle() {
         let dir = TempDir::new().unwrap();
         let paths = LauncherPaths::with_dirs(
@@ -851,6 +1199,8 @@ mod tests {
             dir.path().join("icons"),
             dir.path().join("win_start"),
             dir.path().join("win_wrap"),
+            dir.path().join("mac_apps"),
+            dir.path().join("mac_icons"),
             dir.path().join("pids"),
         );
 

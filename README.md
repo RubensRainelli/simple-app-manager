@@ -18,10 +18,13 @@ Built **100% in Rust** (no Electron, no Tauri, no WebView bloat), with an interf
 
 ### ✨ What Can You Do Without Opening a Terminal?
 
-- **Find your apps automatically:** Simple App Manager checks your common `AppImage` folders (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`) and JS tool caches (`npx`, global npm/pnpm/bun packages), even when Node.js is installed through `nvm`, `fnm`, `volta`, `bun`, or `pnpm`.
-- **Add apps to your system menu with an icon:** Create a clean Start Menu shortcut (on Windows, running silently without a flashing black console box) or an application menu launcher with an icon (on Linux X11 & Wayland).
+- **Find your apps automatically:** Simple App Manager checks your common `AppImage` folders on Linux (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`) and JS tool caches (`npx`, global npm/pnpm/bun packages), even when Node.js is installed through `nvm`, `fnm`, `volta`, `bun`, `pnpm`, or **Homebrew** on macOS.
+- **Add apps to your system menu with an icon:**
+  - **Linux (X11 & Wayland):** desktop launcher + icon + executable wrapper.
+  - **Windows:** Start Menu `.lnk` shortcut running silently without a flashing black console box.
+  - **macOS (Apple Silicon & Intel):** native `.app` bundle inside `~/Applications/` so your JS tools appear right in Spotlight and Launchpad.
 - **One-click launch & Open in Browser:** When an app starts a local web interface (like `http://localhost:3000` or `http://localhost:5173`), Simple App Manager detects the local port automatically and offers an **Open in Browser** button (or opens it for you automatically).
-- **Control everything from the System Tray:** Use the small icon near your clock to see running apps, open their web UIs in your browser, stop individual apps, or stop everything cleanly. If your desktop environment does not support a tray icon, Simple App Manager continues working normally in fallback mode.
+- **Control everything from the System Tray / Menu Bar:** Use the icon near your clock (Linux tray, Windows notification area, or macOS Menu Bar) to see running apps, open their web UIs in your browser, stop individual apps, or stop everything cleanly. If your desktop environment does not support a tray icon, Simple App Manager continues working normally in fallback mode.
 - **Optional, non-intrusive updates:**
   - For **AppImages**, you can download an app from a direct link or GitHub Release page, or save an optional update link (`update_url`) to update it with one click whenever *you* decide.
   - For **JS apps (`npx`, `bunx`, `pnpx`)**, choose whether to keep your cached/pinned version or always run `@latest`, plus an optional manual **Update** button. Nothing is ever updated behind your back.
@@ -31,11 +34,13 @@ Built **100% in Rust** (no Electron, no Tauri, no WebView bloat), with an interf
 #### Option 1 — Download a Pre-built App (Recommended for most users)
 
 1. Open the **[Releases page](https://github.com/RubensRainelli/simple-app-manager/releases)** on GitHub.
-2. Download the archive for your computer:
-   - **Linux (x86_64):** `simple-app-manager-linux-x86_64.tar.gz`
+2. Download the package for your computer:
+   - **Linux (x86_64 AppImage — single-file app):** `SimpleAppManager-x86_64.AppImage` (`chmod +x SimpleAppManager-x86_64.AppImage` and run!)
+   - **Linux (x86_64 portable archive):** `simple-app-manager-linux-x86_64.tar.gz`
    - **Windows (x86_64):** `simple-app-manager-windows-x86_64.zip`
-3. Extract the folder anywhere (make sure to keep `LICENSE`, `LICENSE.it`, `NOTICE.md`, and `NOTICE_IT.md` alongside the app as required by PEFL).
-4. Double-click `simple-app-manager` (or `simple-app-manager.exe` on Windows).
+   - **macOS (Universal — Apple Silicon M1–M4 + Intel):** `SimpleAppManager-macos-universal.dmg` (or `simple-app-manager-macos-universal.tar.gz`)
+3. For `.tar.gz` / `.zip`, extract the folder anywhere (make sure to keep `LICENSE`, `LICENSE.it`, `NOTICE.md`, and `NOTICE_IT.md` alongside the app as required by PEFL); on macOS `.dmg`, drag **Simple App Manager.app** into **Applications**.
+4. Open **Simple App Manager**.
 
 #### Option 2 — Build from Source (for developers)
 
@@ -50,16 +55,17 @@ cargo run --release
 1. **First Launch (PEFL License Screen):** Simple App Manager displays the **Personal and Educational Free License (PEFL v1.0)** at startup. Check the box to accept (you can optionally remember your acceptance locally for up to 7 days) and click **Accept & Continue**.
 2. **Browse & Filter:** Use the search bar or filter tabs (**All**, **With Launcher**, **Without Launcher**, **Running**).
 3. **Add a JS Tool:** Click **+ Add JS App**, pick `npx` / `bunx` / `pnpx`, enter the package name (for example `@modelcontextprotocol/inspector`), and click **Add App**.
-4. **Add or Download an AppImage:** Click **+ Add AppImage**, choose either a local `.AppImage` file or paste a direct download link / GitHub repository URL.
+4. **Add or Download an AppImage (Linux):** Click **+ Add AppImage**, choose either a local `.AppImage` file or paste a direct download link / GitHub repository URL.
 5. **Create a System Menu Launcher:** Click **Create Launcher** on any app card to pick a friendly name, custom icon, optional working folder, and optional update link.
 6. **Launch, Open Web UI, or Stop:** Click **Launch**. If it is a web tool, an **Open in Browser** button appears automatically. Use **Stop** (gentle close) or **Force Kill** (immediate close) when you are done.
 
 ### ❓ FAQ & Troubleshooting
 
+- **macOS says "Simple App Manager can't be opened because Apple cannot check it for malicious software":** Personal/unnotarized builds can be opened safely by **Right-Click (or Control-Click) → Open** in Finder (or **System Settings → Privacy & Security → Open Anyway**, or `xattr -cr "/Applications/Simple App Manager.app"`).
 - **My app does not appear in the tray icon near the clock (Linux Wayland/Hyprland/Noctalia/GNOME):** Make sure a StatusNotifierItem host (e.g. `waybar` tray module, Noctalia tray, or GNOME AppIndicator extension) is active. If none is present, Simple App Manager detects this safely and closes normally when you close the window.
-- **`npx` says "Not found" even though I have Node.js:** Open **Settings** and click **Rescan**. Simple App Manager scans `PATH`, `nvm`, `fnm`, `volta`, `bun`, and `pnpm` automatically.
-- **I clicked Launch for an AppImage on Linux and nothing happened:** Ensure FUSE (`libfuse2` / `fuse3`) is installed on your Linux distribution so AppImages can mount and run.
-- **How do I change language between English and Italian?** Click **EN / IT** in the top-right bar, or open **Settings → Interface & Tray Language**. Both the window and the system tray menu update immediately.
+- **`npx` says "Not found" even though I have Node.js:** Open **Settings** and click **Rescan**. Simple App Manager scans `PATH`, `nvm`, `fnm`, `volta`, `bun`, `pnpm`, and Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`) automatically.
+- **I clicked Launch for an AppImage on Linux and nothing happened:** Ensure FUSE (`libfuse2` / `libfuse2t64` / `fuse3`) is installed on your Linux distribution so AppImages can mount and run.
+- **How do I change language between English and Italian?** Click **EN / IT** in the top-right bar, or open **Settings → Interface & Tray Language**. Both the window and the system tray / menu bar update immediately.
 
 ---
 
@@ -93,10 +99,13 @@ Scritto **100% in Rust** (senza Electron, Tauri o WebView pesanti), con interfac
 
 ### ✨ Cosa Puoi Fare Senza Aprire il Terminale?
 
-- **Rilevamento automatico delle tue app:** Simple App Manager controlla le cartelle classiche degli `AppImage` (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`) e le cache/pacchetti JS (`npx`, pacchetti globali npm/pnpm/bun), trovando anche gli ambienti installati tramite `nvm`, `fnm`, `volta`, `bun` o `pnpm`.
-- **Aggiungi le app al menu di sistema con un'icona:** Crea un collegamento pulito nel Menu Start (su Windows viene avviato in modo silenzioso senza mostrare finestre nere del prompt) oppure un launcher nel menu delle applicazioni Linux (X11 e Wayland) completo di icona.
+- **Rilevamento automatico delle tue app:** Simple App Manager controlla le cartelle classiche degli `AppImage` su Linux (`~/Applications`, `~/Downloads`, `~/.local/bin`, `~/AppImages`) e le cache/pacchetti JS (`npx`, pacchetti globali npm/pnpm/bun), trovando anche gli ambienti installati tramite `nvm`, `fnm`, `volta`, `bun`, `pnpm` oppure **Homebrew** su macOS.
+- **Aggiungi le app al menu di sistema con un'icona:**
+  - **Linux (X11 e Wayland):** launcher `.desktop` + icona + script wrapper.
+  - **Windows:** collegamento `.lnk` nel Menu Start avviato in modo silenzioso senza finestre nere del prompt.
+  - **macOS (Apple Silicon & Intel):** pacchetto nativo `.app` in `~/Applications/` così le app JS compaiono in Spotlight e Launchpad.
 - **Avvio con un clic e apertura nel browser:** Se un'app apre un'interfaccia web locale (es. `http://localhost:3000` o `http://localhost:5173`), Simple App Manager rileva automaticamente la porta locale e mostra il pulsante **Apri nel browser** (oppure lo apre subito al posto tuo).
-- **Controlla tutto dall'icona vicino all'orologio (System Tray):** Vedi le app in esecuzione, apri la loro pagina nel browser, arresta una singola app o chiudile tutte. Se il tuo desktop non ha una barra tray attiva, Simple App Manager passa in modalità fallback sicura senza errori.
+- **Controlla tutto dall'icona vicino all'orologio (System Tray / Barra dei Menu):** Vedi le app in esecuzione, apri la loro pagina nel browser, arresta una singola app o chiudile tutte. Se il tuo desktop non ha una barra tray attiva, Simple App Manager passa in modalità fallback sicura senza errori.
 - **Aggiornamenti opzionali e mai forzati:**
   - Per gli **AppImage**, puoi scaricare un'app da un link diretto o da una pagina GitHub Release e salvare un link opzionale (`update_url`) per aggiornarla con un clic solo quando lo decidi tu.
   - Per le **app JS (`npx`, `bunx`, `pnpx`)**, puoi scegliere tra versione locale/fissata oppure `@latest`, usando il pulsante manuale **Aggiorna** solo quando vuoi.
@@ -106,11 +115,13 @@ Scritto **100% in Rust** (senza Electron, Tauri o WebView pesanti), con interfac
 #### Opzione 1 — Scarica l'App Pronta (Consigliato)
 
 1. Vai alla pagina **[Releases](https://github.com/RubensRainelli/simple-app-manager/releases)** su GitHub.
-2. Scarica il pacchetto adatto al tuo PC:
-   - **Linux (x86_64):** `simple-app-manager-linux-x86_64.tar.gz`
+2. Scarica il pacchetto adatto al tuo computer:
+   - **Linux (x86_64 AppImage — file singolo):** `SimpleAppManager-x86_64.AppImage` (`chmod +x SimpleAppManager-x86_64.AppImage` e avvia!)
+   - **Linux (x86_64 archivio portatile):** `simple-app-manager-linux-x86_64.tar.gz`
    - **Windows (x86_64):** `simple-app-manager-windows-x86_64.zip`
-3. Estrai la cartella dove preferisci (ricorda di mantenere insieme all'eseguibile i file `LICENSE`, `LICENSE.it`, `NOTICE.md` e `NOTICE_IT.md` come previsto dalla licenza PEFL).
-4. Fai doppio clic su `simple-app-manager` (o `simple-app-manager.exe` su Windows).
+   - **macOS (Universal — Apple Silicon M1–M4 + Intel):** `SimpleAppManager-macos-universal.dmg` (oppure `simple-app-manager-macos-universal.tar.gz`)
+3. Per `.tar.gz` / `.zip`, estrai la cartella dove preferisci (ricorda di mantenere insieme all'eseguibile i file `LICENSE`, `LICENSE.it`, `NOTICE.md` e `NOTICE_IT.md` come previsto dalla licenza PEFL); su macOS `.dmg`, trascina **Simple App Manager.app** in **Applicazioni**.
+4. Avvia **Simple App Manager**.
 
 #### Opzione 2 — Compila dal Codice Sorgente (per sviluppatori)
 
@@ -125,16 +136,17 @@ cargo run --release
 1. **Primo Avvio (Finestra Licenza PEFL):** All'avvio Simple App Manager mostra la licenza **Personal and Educational Free License (PEFL v1.0)**. Spunta la casella per accettare (puoi anche scegliere di ricordare l'accettazione in locale per un massimo di 7 giorni) e premi **Accetta e Continua**.
 2. **Cerca e Filtra:** Usa la barra di ricerca o i filtri (**Tutti**, **Con Launcher**, **Senza Launcher**, **In Esecuzione**).
 3. **Aggiungi un'App JS:** Apri **+ Aggiungi App JS**, scegli `npx` / `bunx` / `pnpx`, scrivi il nome del pacchetto (ad esempio `@modelcontextprotocol/inspector`) e clicca **Aggiungi App**.
-4. **Aggiungi o Scarica un AppImage:** Apri **+ Aggiungi AppImage** per registrare un file `.AppImage` già presente sul PC oppure scaricarlo da un link diretto / repository GitHub.
+4. **Aggiungi o Scarica un AppImage (Linux):** Apri **+ Aggiungi AppImage** per registrare un file `.AppImage` già presente sul PC oppure scaricarlo da un link diretto / repository GitHub.
 5. **Crea il Launcher nel Menu:** Clicca **Crea Launcher** su qualsiasi scheda per scegliere nome, icona personalizzata, eventuale cartella di lavoro e link di aggiornamento opzionale.
 6. **Avvia, Apri nel Browser o Arresta:** Clicca **Avvia**. Se l'app espone un sito locale, apparirà **Apri nel browser**. Usa **Arresta** (chiusura pulita) o **Chiusura forzata** quando vuoi terminarla.
 
 ### ❓ Domande Frequenti e Risoluzione Problemi
 
+- **macOS mostra "Impossibile aprire Simple App Manager perché Apple non può verificarne l'assenza di malware":** Per le build personali non notarizzate, fai **Clic destro (o Ctrl+clic) → Apri** nel Finder (oppure **Impostazioni di Sistema → Privacy e sicurezza → Apri comunque**, o `xattr -cr "/Applications/Simple App Manager.app"`).
 - **Non vedo l'icona vicino all'orologio su Linux (Wayland/Noctalia/Hyprland/GNOME):** Verifica che sia attivo un servizio StatusNotifierItem (es. modulo tray di `waybar`, tray di Noctalia o estensione AppIndicator su GNOME). Se assente, Simple App Manager funziona comunque in sicurezza e si chiude normalmente alla chiusura della finestra.
-- **`npx` risulta "Non trovato" anche se ho installato Node.js:** Apri **Impostazioni** e premi **Aggiorna lista**. L'app cerca automaticamente in `PATH`, `nvm`, `fnm`, `volta`, `bun` e `pnpm`.
-- **Ho avviato un AppImage su Linux ma non parte:** Controlla che sulla tua distribuzione sia installato FUSE (`libfuse2` o `fuse3`), necessario per eseguire gli AppImage.
-- **Come cambio lingua tra Italiano e Inglese?** Clicca **IT / EN** in alto a destra oppure vai su **Impostazioni → Lingua Interfaccia e Tray**. Sia la finestra sia la System Tray cambiano lingua all'istante.
+- **`npx` risulta "Non trovato" anche se ho installato Node.js:** Apri **Impostazioni** e premi **Aggiorna lista**. L'app cerca automaticamente in `PATH`, `nvm`, `fnm`, `volta`, `bun`, `pnpm` e Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`).
+- **Ho avviato un AppImage su Linux ma non parte:** Controlla che sulla tua distribuzione sia installato FUSE (`libfuse2`, `libfuse2t64` o `fuse3`), necessario per eseguire gli AppImage.
+- **Come cambio lingua tra Italiano e Inglese?** Clicca **IT / EN** in alto a destra oppure vai su **Impostazioni → Lingua Interfaccia e Tray**. Sia la finestra sia la System Tray / Barra dei Menu cambiano lingua all'istante.
 
 ---
 

@@ -232,7 +232,12 @@ impl LauncherEditorState {
         let preview_desktop_or_lnk = app
             .launcher
             .as_ref()
-            .and_then(|l| l.desktop_file.as_ref().or(l.windows_lnk.as_ref()))
+            .and_then(|l| {
+                l.desktop_file
+                    .as_ref()
+                    .or(l.windows_lnk.as_ref())
+                    .or(l.macos_app_bundle.as_ref())
+            })
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
@@ -699,6 +704,22 @@ pub fn show_add_appimage_view(
 
     ui.heading(t(lang, TextKey::AddAppImageTitle));
     ui.label(t(lang, TextKey::AddAppImageSubtitle));
+    #[cfg(target_os = "macos")]
+    {
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(59, 130, 246, 20))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(59, 130, 246)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(t(lang, TextKey::MacOsAppImageNote))
+                        .color(Color32::from_rgb(96, 165, 250))
+                        .small(),
+                );
+            });
+    }
     ui.add_space(10.0);
 
     ui.horizontal(|ui| {

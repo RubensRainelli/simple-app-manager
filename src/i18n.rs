@@ -163,6 +163,7 @@ pub enum TextKey {
     BtnDownloadInstall,
     BtnAddLocalAppImage,
     DownloadingLabel,
+    MacOsAppImageNote,
 
     // Settings
     SettingsTitle,
@@ -413,6 +414,8 @@ pub fn t(lang: Language, key: TextKey) -> &'static str {
         (Language::It, TextKey::BtnAddLocalAppImage) => "Registra AppImage",
         (Language::En, TextKey::DownloadingLabel) => "Downloading...",
         (Language::It, TextKey::DownloadingLabel) => "Download in corso...",
+        (Language::En, TextKey::MacOsAppImageNote) => "Note: .AppImage files are native to Linux. On macOS you can still organize them or focus on JS Runner apps (npx, bunx, pnpx) with native ~/Applications/*.app launchers.",
+        (Language::It, TextKey::MacOsAppImageNote) => "Nota: i file .AppImage sono nativi di Linux. Su macOS puoi comunque catalogarli oppure usare le app JS (npx, bunx, pnpx) con launcher nativi in ~/Applications/*.app.",
 
         (Language::En, TextKey::SettingsTitle) => "Settings & Environment",
         (Language::It, TextKey::SettingsTitle) => "Impostazioni e Ambiente",

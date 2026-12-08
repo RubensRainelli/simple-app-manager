@@ -24,8 +24,8 @@ Many modern JS/AI/developer tools (such as Vite apps, MCP Inspector, Open WebUI,
 2. Filters sockets strictly in state `0A` (`TCP_LISTEN`), mapping decimal socket `inode -> local_port` (parsed from hexadecimal `local_address`).
 3. Iterates `/proc/<pid>/fd/*` symlinks for every PID in the app's subtree, extracting `socket:[<inode>]` via `parse_socket_inode()` and matching against listening inodes.
 
-### Windows (`listeners` / IP Helper API)
-On `target_os = "windows"`, `detect_listening_ports_for_pids` queries active OS listeners via `listeners::get_all()`, matches TCP listeners belonging to any PID in the process tree, and collects their listening port numbers.
+### Windows & macOS (`listeners` / IP Helper & Darwin `libproc`)
+On both `target_os = "windows"` and `target_os = "macos"`, `detect_listening_ports_for_pids` queries active OS listeners via `listeners::get_all()`, matches TCP listeners belonging to any PID in the process tree, and collects their listening port numbers.
 
 ### Primary Web UI Port Selection (`select_primary_http_port`)
 Given one or more listening TCP ports:

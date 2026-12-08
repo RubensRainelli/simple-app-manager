@@ -166,9 +166,11 @@ pub fn collect_version_manager_bin_dirs() -> Vec<(PathBuf, String)> {
     if let Some(h) = &home {
         fnm_roots.push(h.join(".fnm"));
         fnm_roots.push(h.join(".local/share/fnm"));
+        fnm_roots.push(h.join("Library/Application Support/fnm"));
     }
     if let Some(b) = &base_dirs {
         fnm_roots.push(b.data_local_dir().join("fnm"));
+        fnm_roots.push(b.data_dir().join("fnm"));
     }
     for root in fnm_roots {
         let versions = root.join("node-versions");
@@ -225,6 +227,7 @@ pub fn collect_version_manager_bin_dirs() -> Vec<(PathBuf, String)> {
     }
     if let Some(h) = &home {
         pnpm_dirs.push(h.join(".local/share/pnpm"));
+        pnpm_dirs.push(h.join("Library/pnpm"));
     }
     if let Some(b) = &base_dirs {
         pnpm_dirs.push(b.data_local_dir().join("pnpm"));
@@ -233,6 +236,17 @@ pub fn collect_version_manager_bin_dirs() -> Vec<(PathBuf, String)> {
     for dir in pnpm_dirs {
         if dir.is_dir() {
             dirs.push((dir, "pnpm".to_string()));
+        }
+    }
+
+    // macOS Homebrew (Apple Silicon & Intel)
+    #[cfg(target_os = "macos")]
+    {
+        for brew_bin in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let p = PathBuf::from(brew_bin);
+            if p.is_dir() {
+                dirs.push((p, "homebrew".to_string()));
+            }
         }
     }
 
@@ -342,26 +356,33 @@ fn find_executable_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// Default AppImage locations across Linux distributions.
 pub fn default_appimage_folders() -> Vec<PathBuf> {
-    let Some(user) = UserDirs::new() else {
-        return Vec::new();
-    };
-    let home = user.home_dir();
-    let mut out = vec![
-        home.join("Applications"),
-        home.join("AppImages"),
-        home.join(".local/bin"),
-    ];
-    if let Some(dl) = user.download_dir() {
-        if !out.contains(&dl.to_path_buf()) {
-            out.push(dl.to_path_buf());
+    #[cfg(target_os = "linux")]
+    {
+        let Some(user) = UserDirs::new() else {
+            return Vec::new();
+        };
+        let home = user.home_dir();
+        let mut out = vec![
+            home.join("Applications"),
+            home.join("AppImages"),
+            home.join(".local/bin"),
+        ];
+        if let Some(dl) = user.download_dir() {
+            if !out.contains(&dl.to_path_buf()) {
+                out.push(dl.to_path_buf());
+            }
+        } else {
+            out.push(home.join("Downloads"));
         }
-    } else {
-        out.push(home.join("Downloads"));
+        out
     }
-    out
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
 }
 
-/// Default npm `_npx` cache directories across Linux & Windows.
+/// Default npm `_npx` cache directories across Linux, macOS & Windows.
 pub fn default_npx_cache_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(val) = env::var_os("NPM_CONFIG_CACHE") {
@@ -405,11 +426,26 @@ pub fn default_global_js_dirs() -> Vec<(PathBuf, JsRunnerKind)> {
         if bun_nm.is_dir() {
             dirs.push((bun_nm, JsRunnerKind::Bunx));
         }
-        let pnpm_nm = user
-            .home_dir()
-            .join(".local/share/pnpm/global/5/node_modules");
-        if pnpm_nm.is_dir() {
-            dirs.push((pnpm_nm, JsRunnerKind::Pnpx));
+        for pnpm_rel in [
+            ".local/share/pnpm/global/5/node_modules",
+            "Library/pnpm/global/5/node_modules",
+        ] {
+            let pnpm_nm = user.home_dir().join(pnpm_rel);
+            if pnpm_nm.is_dir() {
+                dirs.push((pnpm_nm, JsRunnerKind::Pnpx));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for brew_nm in [
+            "/opt/homebrew/lib/node_modules",
+            "/usr/local/lib/node_modules",
+        ] {
+            let p = PathBuf::from(brew_nm);
+            if p.is_dir() {
+                dirs.push((p, JsRunnerKind::Npx));
+            }
         }
     }
     let mut seen = HashSet::new();
@@ -726,6 +762,9 @@ pub fn merge_discovered_apps(
                 if existing_launcher.windows_lnk.is_none() {
                     existing_launcher.windows_lnk = detected.windows_lnk;
                 }
+                if existing_launcher.macos_app_bundle.is_none() {
+                    existing_launcher.macos_app_bundle = detected.macos_app_bundle;
+                }
                 if existing_launcher.icon_path.is_none() {
                     existing_launcher.icon_path = detected.icon_path;
                 }
@@ -880,6 +919,8 @@ mod tests {
             dir.path().join("icons"),
             dir.path().join("win_start"),
             dir.path().join("win_wrap"),
+            dir.path().join("mac_apps"),
+            dir.path().join("mac_icons"),
             dir.path().join("pids"),
         );
 
