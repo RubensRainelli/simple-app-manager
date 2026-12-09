@@ -1851,6 +1851,7 @@ pub fn discover_apps_from_linux_launchers(paths: &LauncherPaths) -> Vec<ManagedA
                     discovered_source: DiscoverySource::SystemLauncher,
                     favorite: false,
                     custom_port: None,
+                    custom_url: None,
                     notes: String::new(),
                 }
             }
@@ -1880,6 +1881,7 @@ pub fn discover_apps_from_linux_launchers(paths: &LauncherPaths) -> Vec<ManagedA
                     discovered_source: DiscoverySource::SystemLauncher,
                     favorite: false,
                     custom_port: None,
+                    custom_url: None,
                     notes: String::new(),
                 }
             }
@@ -2151,6 +2153,7 @@ mod tests {
             discovered_source: DiscoverySource::Manual,
             favorite: false,
             custom_port: None,
+            custom_url: None,
             notes: String::new(),
         }
     }
@@ -2346,6 +2349,7 @@ mod tests {
             discovered_source: DiscoverySource::NpxCache,
             favorite: false,
             custom_port: None,
+            custom_url: None,
             notes: String::new(),
         };
 

@@ -48,8 +48,8 @@ use crate::models::{
 use crate::process_manager::{open_url_in_browser, snapshots_meaningfully_differ, ProcessManager};
 use crate::scanner::{
     build_enriched_path, clean_appimage_display_name, dedicated_applications_dir,
-    default_appimage_folders, is_path_in_downloads_dir, is_path_inside_any_dir, scan_all,
-    scan_system_desktop_apps, verify_cli_command,
+    default_appimage_folders, is_path_in_downloads_dir, is_path_inside_any_dir, probe_cli_target,
+    scan_all, scan_system_desktop_apps, verify_cli_command, CliProbeResult,
 };
 use crate::sequence::{
     create_or_update_sequence_launcher, execute_sequence, remove_sequence_launcher,
@@ -99,6 +99,7 @@ enum BgMessage {
         apps: Vec<ManagedApp>,
         runners: Vec<RunnerStatus>,
     },
+    CliProbeCompleted(CliProbeResult),
     ProcessSnapshot(HashMap<String, RunningAppState>),
     DesktopAppsScanned(Vec<SystemDesktopApp>),
     SequenceProgress {
@@ -906,6 +907,7 @@ impl SimpleAppManagerApp {
                                 discovered_source: DiscoverySource::Manual,
                                 favorite: false,
                                 custom_port: None,
+                                custom_url: None,
                                 notes: String::new(),
                             };
 
@@ -1021,6 +1023,43 @@ impl SimpleAppManagerApp {
                         }
                     }
                 }
+                BgMessage::CliProbeCompleted(probe) => {
+                    let ed = &mut self.terminal_tab_state.cli_editor;
+                    ed.probing = false;
+                    ed.probe_status = Some(probe.detail.clone());
+                    if let Some(p) = probe.port {
+                        ed.custom_port = p.to_string();
+                    }
+                    if let Some(detected_url) = probe.url {
+                        let existing_trimmed = ed.custom_url.trim();
+                        if existing_trimmed.is_empty() {
+                            ed.custom_url = detected_url;
+                        } else if existing_trimmed.starts_with('/') {
+                            if let Some(p) = probe.port {
+                                ed.custom_url = format!("http://localhost:{p}{existing_trimmed}");
+                            }
+                        } else {
+                            let existing_has_path = existing_trimmed
+                                .split("://")
+                                .nth(1)
+                                .is_some_and(|after_scheme| {
+                                    after_scheme
+                                        .find('/')
+                                        .is_some_and(|idx| after_scheme[idx..].len() > 1)
+                                });
+                            if existing_has_path {
+                                if let Some(p) = probe.port {
+                                    ed.custom_url = crate::process_manager::replace_url_port(
+                                        existing_trimmed,
+                                        p,
+                                    );
+                                }
+                            } else {
+                                ed.custom_url = detected_url;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1064,9 +1103,9 @@ impl SimpleAppManagerApp {
         self.quick_list_state.focus_search = true;
         self.on_window_shown(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-            360.0, 420.0,
+            380.0, 440.0,
         )));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 560.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(460.0, 580.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.sync_tray();
@@ -1242,6 +1281,7 @@ impl SimpleAppManagerApp {
         }
 
         app.custom_port = editor.custom_port_str.trim().parse::<u16>().ok();
+        app.custom_url = Some(editor.custom_url_str.trim().to_string()).filter(|s| !s.is_empty());
         app.update.update_url =
             Some(editor.update_url_str.trim().to_string()).filter(|s| !s.is_empty());
 
@@ -2057,7 +2097,7 @@ impl eframe::App for SimpleAppManagerApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("✕").clicked() {
+                                        if ui.small_button("×").clicked() {
                                             dismiss = true;
                                         }
                                     },
@@ -2105,7 +2145,7 @@ impl eframe::App for SimpleAppManagerApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("✕").clicked() {
+                                        if ui.small_button("×").clicked() {
                                             dismiss_toast = true;
                                         }
                                     },
@@ -2139,6 +2179,26 @@ impl eframe::App for SimpleAppManagerApp {
                             let enriched = build_enriched_path();
                             self.terminal_tab_state.cli_editor.check_result =
                                 Some(verify_cli_command(&cmd, &enriched));
+                        }
+                        TerminalTabAction::ProbeCliTarget {
+                            command,
+                            args,
+                            editing_id,
+                        } => {
+                            let enriched = build_enriched_path();
+                            let live_ports = editing_id
+                                .as_deref()
+                                .and_then(|id| self.running_states.get(id))
+                                .map(|st| st.listening_ports.clone())
+                                .unwrap_or_default();
+                            let tx = self.bg_tx.clone();
+                            let ctx_clone = ctx.clone();
+                            thread::spawn(move || {
+                                let probe =
+                                    probe_cli_target(&command, &args, &enriched, &live_ports);
+                                let _ = tx.send(BgMessage::CliProbeCompleted(probe));
+                                ctx_clone.request_repaint();
+                            });
                         }
                         TerminalTabAction::SaveCliApp(boxed_app) => {
                             let mut app = *boxed_app;

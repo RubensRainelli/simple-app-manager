@@ -253,6 +253,8 @@ pub struct ManagedApp {
     #[serde(default)]
     pub custom_port: Option<u16>,
     #[serde(default)]
+    pub custom_url: Option<String>,
+    #[serde(default)]
     pub notes: String,
 }
 

@@ -389,7 +389,7 @@ pub fn show_settings_view(
                         } else {
                             ui.label(
                                 RichText::new(format!(
-                                    "✕ {} — {}",
+                                    "× {} — {}",
                                     r.kind.display_name(),
                                     t(lang, TextKey::RunnerMissing)
                                 ))

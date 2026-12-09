@@ -49,8 +49,11 @@ pub struct CliEditorState {
     pub args: String,
     pub working_dir: String,
     pub custom_port: String,
+    pub custom_url: String,
     pub description: String,
     pub run_in_terminal: bool,
+    pub probing: bool,
+    pub probe_status: Option<String>,
     pub check_result: Option<CliCheckStatus>,
     pub error: Option<String>,
 }
@@ -75,8 +78,11 @@ impl CliEditorState {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 custom_port: app.custom_port.map(|p| p.to_string()).unwrap_or_default(),
+                custom_url: app.custom_url.clone().unwrap_or_default(),
                 description: app.description.clone(),
                 run_in_terminal: *run_in_terminal,
+                probing: false,
+                probe_status: None,
                 check_result: status.cloned(),
                 error: None,
             }
@@ -196,6 +202,11 @@ pub struct TerminalTabState {
 pub enum TerminalTabAction {
     None,
     CheckCliInput(String),
+    ProbeCliTarget {
+        command: String,
+        args: Vec<String>,
+        editing_id: Option<String>,
+    },
     SaveCliApp(Box<ManagedApp>),
     VerifyCliApp(String),
     LaunchApp(String),
@@ -337,7 +348,7 @@ fn show_cli_programs_subtab(
                         } else {
                             ui.label(
                                 RichText::new(format!(
-                                    "✗ {}: {}",
+                                    "× {}: {}",
                                     t(lang, TextKey::CliStatusMissing),
                                     chk.detail
                                 ))
@@ -383,6 +394,63 @@ fn show_cli_programs_subtab(
                             .desired_width(100.0)
                             .hint_text("8000"),
                     );
+                    ui.end_row();
+
+                    ui.label(t(lang, TextKey::FieldTargetUrl));
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.custom_url)
+                                    .desired_width(240.0)
+                                    .hint_text(t(lang, TextKey::FieldTargetUrlHint)),
+                            );
+                            let detect_enabled = !ed.probing && !ed.command.trim().is_empty();
+                            ui.add_enabled_ui(detect_enabled, |ui| {
+                                if ui.button(t(lang, TextKey::BtnDetectTargetUrl)).clicked() {
+                                    let parsed_args = shlex::split(&ed.args).unwrap_or_else(|| {
+                                        ed.args.split_whitespace().map(str::to_string).collect()
+                                    });
+                                    ed.probing = true;
+                                    ed.probe_status = None;
+                                    *action = TerminalTabAction::ProbeCliTarget {
+                                        command: ed.command.trim().to_string(),
+                                        args: parsed_args,
+                                        editing_id: ed.editing_id.clone(),
+                                    };
+                                }
+                            });
+                            if ed.probing {
+                                ui.spinner();
+                            }
+                        });
+                        if let Some(status) = &ed.probe_status {
+                            ui.label(RichText::new(status).small().weak());
+                        }
+                        let preview_port = ed.custom_port.trim().parse::<u16>().ok();
+                        let preview_url_opt = Some(ed.custom_url.trim()).filter(|s| !s.is_empty());
+                        let parsed_args = shlex::split(&ed.args).unwrap_or_else(|| {
+                            ed.args.split_whitespace().map(str::to_string).collect()
+                        });
+                        if let Some((eff, arg_override)) =
+                            crate::process_manager::preview_target_url(
+                                preview_port,
+                                preview_url_opt,
+                                &parsed_args,
+                            )
+                        {
+                            let note = if let Some(p) = arg_override {
+                                format!(
+                                    "{}: {} ({}: {p})",
+                                    t(lang, TextKey::TargetUrlPreviewLabel),
+                                    eff,
+                                    t(lang, TextKey::TargetUrlArgOverrideNote)
+                                )
+                            } else {
+                                format!("{}: {eff}", t(lang, TextKey::TargetUrlPreviewLabel))
+                            };
+                            ui.label(RichText::new(note).small().weak());
+                        }
+                    });
                     ui.end_row();
 
                     ui.label(t(lang, TextKey::FieldDescription));
@@ -448,6 +516,8 @@ fn show_cli_programs_subtab(
                             ed.description.trim().to_string()
                         };
 
+                        let custom_url =
+                            Some(ed.custom_url.trim().to_string()).filter(|s| !s.is_empty());
                         let app = ManagedApp {
                             id,
                             name: display_name,
@@ -464,6 +534,7 @@ fn show_cli_programs_subtab(
                             discovered_source: DiscoverySource::Manual,
                             favorite: existing_app.is_some_and(|a| a.favorite),
                             custom_port,
+                            custom_url,
                             notes: existing_app.map(|a| a.notes.clone()).unwrap_or_default(),
                         };
                         *ed = CliEditorState::default();
@@ -577,6 +648,28 @@ fn show_cli_programs_subtab(
                             }
                             ui.label(RichText::new(cmd_preview).small().monospace().weak());
                         }
+                        if let Some((preview_url, override_port)) =
+                            crate::process_manager::preview_target_url(
+                                app.custom_port,
+                                app.custom_url.as_deref(),
+                                app.kind.extra_args(),
+                            )
+                        {
+                            let target_label = if let Some(override_p) = override_port {
+                                format!(
+                                    "{}: {} ({}: {override_p})",
+                                    t(lang, TextKey::TargetUrlPreviewLabel),
+                                    preview_url,
+                                    t(lang, TextKey::TargetUrlArgOverrideNote)
+                                )
+                            } else {
+                                format!(
+                                    "{}: {preview_url}",
+                                    t(lang, TextKey::TargetUrlPreviewLabel)
+                                )
+                            };
+                            ui.label(RichText::new(target_label).small().weak());
+                        }
                         if let Some(st) = cli_status {
                             if st.available {
                                 ui.label(
@@ -642,7 +735,7 @@ fn show_cli_programs_subtab(
                             if ui.button(lbtn).clicked() {
                                 *action = TerminalTabAction::EditAppLauncher(Box::new(app.clone()));
                             }
-                            if ui.button("✎").clicked() {
+                            if ui.button(t(lang, TextKey::BtnEdit)).clicked() {
                                 state.cli_editor =
                                     CliEditorState::from_app(app, cli_statuses.get(&app.id));
                             }
@@ -817,7 +910,7 @@ fn show_sequences_subtab(
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui.small_button("✕").clicked() {
+                                                    if ui.small_button("×").clicked() {
                                                         remove_idx = Some(idx);
                                                     }
                                                     if idx + 1 < steps_len
@@ -935,7 +1028,13 @@ fn show_sequences_subtab(
                                                     {
                                                         editor.picker_wait_port.clone()
                                                     } else {
-                                                        app.custom_port
+                                                        crate::process_manager::extract_port_override_from_args(app.kind.extra_args())
+                                                            .or(app.custom_port)
+                                                            .or_else(|| {
+                                                                app.custom_url
+                                                                    .as_deref()
+                                                                    .and_then(crate::process_manager::extract_port_from_url)
+                                                            })
                                                             .map(|p| p.to_string())
                                                             .unwrap_or_default()
                                                     };
@@ -1232,7 +1331,7 @@ fn show_sequences_subtab(
                                 *action = TerminalTabAction::CreateSequenceLauncher(seq.id.clone());
                             }
 
-                            if ui.button("✎").clicked() {
+                            if ui.button(t(lang, TextKey::BtnEdit)).clicked() {
                                 state.seq_editor = Some(SequenceEditorState::from_sequence(seq));
                             }
 

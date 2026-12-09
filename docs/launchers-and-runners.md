@@ -13,7 +13,7 @@ Desktop GUI sessions launched from a display manager or application launcher oft
 - **pnpm:** `$PNPM_HOME`, `~/.local/share/pnpm`, `~/Library/pnpm`, `%LOCALAPPDATA%\pnpm`
 - **Homebrew (macOS):** `/opt/homebrew/bin` (Apple Silicon) and `/usr/local/bin` (Intel)
 
-These directories are merged into an enriched `PATH` string (`build_enriched_path()`) that is embedded directly into generated launcher scripts and child process environments, and used by `verify_cli_command()` to verify whether a CLI program exists on disk or in `PATH`.
+These directories are merged into an enriched `PATH` string (`build_enriched_path()`) that is embedded directly into generated launcher scripts and child process environments, and used by `verify_cli_command()` to verify whether a CLI program exists on disk or in `PATH`. The on-demand `probe_cli_target()` helper goes a step further without launching long-running daemons: it checks explicit CLI port overrides (`extract_port_override_from_args()`), inspects already-live sockets for the tool, and runs a fast 1.5s-timeout `--help` probe (`parse_help_for_port_and_url()`) to prefill default ports and subpaths such as `http://localhost:13305/lemonade`. Any port flag in CLI arguments (`--port`, `-p`, `--http-port`, `--listen`, etc.) automatically overrides `custom_port` and updates the port component of `custom_url` via `replace_url_port()` while preserving the configured subpath.
 
 ### `package.json`, Cache, & Lazy Desktop App Scanning
 - **`_npx` cache (`scan_npx_cache_dir`):** Inspects `$NPM_CONFIG_CACHE/_npx/*`, `~/.npm/_npx/*`, and platform cache directories, reading `dependencies` keys in each hash folder's `package.json` and resolving metadata/binaries from `node_modules/<pkg>/package.json`.

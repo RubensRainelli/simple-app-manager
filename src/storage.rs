@@ -269,6 +269,7 @@ mod tests {
             discovered_source: DiscoverySource::Manual,
             favorite: true,
             custom_port: Some(5173),
+            custom_url: None,
             notes: String::new(),
         };
 

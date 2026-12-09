@@ -223,6 +223,7 @@ pub struct LauncherEditorState {
     pub working_dir_str: String,
     pub custom_icon_str: String,
     pub custom_port_str: String,
+    pub custom_url_str: String,
     pub update_url_str: String,
     pub terminal: bool,
     pub is_js_runner: bool,
@@ -266,6 +267,7 @@ impl LauncherEditorState {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let custom_port_str = app.custom_port.map(|p| p.to_string()).unwrap_or_default();
+        let custom_url_str = app.custom_url.clone().unwrap_or_default();
         let update_url_str = app.update.update_url.clone().unwrap_or_default();
 
         let (is_js_runner, version_mode_idx, pinned_version) = match &app.kind {
@@ -305,6 +307,7 @@ impl LauncherEditorState {
             working_dir_str,
             custom_icon_str,
             custom_port_str,
+            custom_url_str,
             update_url_str,
             terminal,
             is_js_runner,
@@ -408,6 +411,45 @@ pub fn show_launcher_editor_modal(
                 ui.add_space(6.0);
                 ui.label(t(lang, TextKey::FieldCustomPort));
                 ui.text_edit_singleline(&mut state.custom_port_str);
+
+                ui.add_space(6.0);
+                ui.label(t(lang, TextKey::FieldTargetUrl));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.custom_url_str)
+                        .hint_text(t(lang, TextKey::FieldTargetUrlHint)),
+                );
+                let preview_port = state
+                    .custom_port_str
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0);
+                let preview_args = state.parsed_extra_args();
+                if let Some((preview_url, arg_override)) =
+                    crate::process_manager::preview_target_url(
+                        preview_port,
+                        Some(&state.custom_url_str),
+                        &preview_args,
+                    )
+                {
+                    let mut preview_line = format!(
+                        "{}: {}",
+                        t(lang, TextKey::TargetUrlPreviewLabel),
+                        preview_url
+                    );
+                    if arg_override.is_some() {
+                        preview_line.push_str(&format!(
+                            "  ({})",
+                            t(lang, TextKey::TargetUrlArgOverrideNote)
+                        ));
+                    }
+                    ui.label(
+                        RichText::new(preview_line)
+                            .small()
+                            .monospace()
+                            .color(Color32::from_rgb(14, 165, 233)),
+                    );
+                }
 
                 if state.is_js_runner {
                     ui.add_space(6.0);
@@ -689,6 +731,7 @@ pub fn show_add_js_view(
                 discovered_source: DiscoverySource::Manual,
                 favorite: false,
                 custom_port: None,
+                custom_url: None,
                 notes: String::new(),
             };
             state.error = None;
@@ -873,6 +916,7 @@ pub fn show_add_appimage_view(
                     discovered_source: DiscoverySource::Manual,
                     favorite: false,
                     custom_port: None,
+                    custom_url: None,
                     notes: String::new(),
                 };
                 state.error = None;

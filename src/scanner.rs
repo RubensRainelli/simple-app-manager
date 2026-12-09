@@ -437,6 +437,239 @@ pub fn verify_cli_command(command: &str, enriched_path: &str) -> CliCheckStatus 
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliProbeResult {
+    pub port: Option<u16>,
+    pub url: Option<String>,
+    pub detail: String,
+}
+
+fn trim_url_token(raw: &str) -> &str {
+    raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '>' | '`'))
+        .trim_end_matches('.')
+}
+
+/// Parses CLI `--help` output for default local URLs, listening ports, and base/prefix subpaths.
+pub fn parse_help_for_port_and_url(help_text: &str) -> (Option<u16>, Option<String>) {
+    let mut found_url: Option<String> = None;
+    let mut found_port: Option<u16> = None;
+    let mut found_subpath: Option<String> = None;
+
+    for raw_line in help_text.lines() {
+        let lower = raw_line.to_ascii_lowercase();
+
+        for token in raw_line.split_whitespace() {
+            let cleaned = trim_url_token(token);
+            let cleaned_lower = cleaned.to_ascii_lowercase();
+            if found_url.is_none()
+                && (cleaned_lower.starts_with("http://localhost:")
+                    || cleaned_lower.starts_with("http://127.0.0.1:")
+                    || cleaned_lower.starts_with("https://localhost:")
+                    || cleaned_lower.starts_with("https://127.0.0.1:")
+                    || cleaned_lower.starts_with("http://0.0.0.0:"))
+            {
+                let normalized = cleaned
+                    .replace("0.0.0.0", "localhost")
+                    .replace("127.0.0.1", "localhost");
+                if let Some(p) = crate::process_manager::extract_port_from_url(&normalized) {
+                    found_port = found_port.or(Some(p));
+                    found_url = Some(normalized);
+                }
+            }
+        }
+
+        if found_port.is_none() && lower.contains("port") {
+            let markers = ["default:", "default=", "defaults to", "default is"];
+            for marker in markers {
+                if let Some(pos) = lower.find(marker) {
+                    let after = &raw_line[pos + marker.len()..];
+                    let digits: String = after
+                        .trim_start()
+                        .chars()
+                        .skip_while(|c| !c.is_ascii_digit())
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(p) = digits.parse::<u16>() {
+                        if (80..=65535).contains(&p) {
+                            found_port = Some(p);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if found_subpath.is_none()
+            && (lower.contains("--base-url")
+                || lower.contains("--base-path")
+                || lower.contains("--root-path")
+                || lower.contains("--prefix"))
+        {
+            let markers = ["default:", "default=", "defaults to", "default is"];
+            for marker in markers {
+                if let Some(pos) = lower.find(marker) {
+                    let after = raw_line[pos + marker.len()..].trim_start();
+                    if let Some(tok) = after.split_whitespace().next() {
+                        let cleaned = tok.trim_matches(|c: char| {
+                            matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '`')
+                        });
+                        if cleaned.starts_with('/') && cleaned.len() > 1 {
+                            found_subpath = Some(cleaned.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if found_url.is_none() {
+        if let (Some(port), Some(sub)) = (found_port, found_subpath) {
+            found_url = Some(format!("http://localhost:{port}{sub}"));
+        }
+    }
+
+    (found_port, found_url)
+}
+
+fn run_help_probe_once(exe: &Path, args: &[&str], enriched_path: &str) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .env("PATH", enriched_path)
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("OWD")
+        .env_remove("ARGV0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+
+    let mut combined = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let mut buf = Vec::new();
+        if out.read_to_end(&mut buf).is_ok() {
+            combined.push_str(&String::from_utf8_lossy(&buf));
+        }
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let mut buf = Vec::new();
+        if err.read_to_end(&mut buf).is_ok() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&String::from_utf8_lossy(&buf));
+        }
+    }
+    if combined.trim().is_empty() {
+        None
+    } else {
+        Some(combined)
+    }
+}
+
+/// Safely detects a CLI command's default/overridden port and target URL without launching the daemon itself.
+/// Checks CLI arg overrides -> live listening sockets -> fast `--help` output probe (1.5s timeout).
+pub fn probe_cli_target(
+    command: &str,
+    extra_args: &[String],
+    enriched_path: &str,
+    live_ports: &[u16],
+) -> CliProbeResult {
+    let arg_port = crate::process_manager::extract_port_override_from_args(extra_args);
+    let live_port = crate::process_manager::select_primary_http_port(live_ports, arg_port);
+
+    let check = verify_cli_command(command, enriched_path);
+    let mut help_port = None;
+    let mut help_url = None;
+
+    if check.available {
+        if let Some(resolved) = &check.resolved_path {
+            let subcmd = extra_args
+                .first()
+                .map(String::as_str)
+                .filter(|s| !s.is_empty() && !s.starts_with('-'));
+
+            if let Some(sub) = subcmd {
+                if let Some(txt) = run_help_probe_once(resolved, &[sub, "--help"], enriched_path) {
+                    let (p, u) = parse_help_for_port_and_url(&txt);
+                    help_port = p;
+                    help_url = u;
+                }
+            }
+            if help_port.is_none() && help_url.is_none() {
+                if let Some(txt) = run_help_probe_once(resolved, &["--help"], enriched_path) {
+                    let (p, u) = parse_help_for_port_and_url(&txt);
+                    help_port = p;
+                    help_url = u;
+                }
+            }
+        }
+    } else if arg_port.is_none() && live_port.is_none() {
+        return CliProbeResult {
+            port: None,
+            url: None,
+            detail: check.detail,
+        };
+    }
+
+    let final_port = arg_port.or(live_port).or(help_port);
+    let final_url = match (help_url, final_port) {
+        (Some(u), Some(p)) => Some(crate::process_manager::replace_url_port(&u, p)),
+        (Some(u), None) => Some(u),
+        (None, Some(p)) => Some(format!("http://localhost:{p}")),
+        (None, None) => None,
+    };
+
+    let detail = match (final_port, &final_url) {
+        (Some(p), Some(u)) if arg_port == Some(p) => {
+            format!("Detected from CLI args: {u}")
+        }
+        (Some(p), Some(u)) if live_port == Some(p) => {
+            format!("Detected from live process: {u}")
+        }
+        (Some(_), Some(u)) => format!("Detected from --help: {u}"),
+        _ => "No default port or URL found in --help; you can enter it manually.".to_string(),
+    };
+
+    CliProbeResult {
+        port: final_port,
+        url: final_url,
+        detail,
+    }
+}
+
 fn find_executable_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let candidates = [
@@ -682,6 +915,7 @@ pub fn scan_npx_cache_dir(npx_dir: &Path) -> Vec<ManagedApp> {
                 discovered_source: DiscoverySource::NpxCache,
                 favorite: false,
                 custom_port: None,
+                custom_url: None,
                 notes: String::new(),
             });
         }
@@ -757,6 +991,7 @@ fn read_global_pkg_dir(pkg_dir: &Path, runner: JsRunnerKind) -> Option<ManagedAp
         discovered_source: DiscoverySource::GlobalPackage,
         favorite: false,
         custom_port: None,
+        custom_url: None,
         notes: String::new(),
     })
 }
@@ -805,6 +1040,7 @@ fn build_appimage_entry(path: PathBuf) -> Option<ManagedApp> {
         discovered_source: DiscoverySource::AppImageFolder,
         favorite: false,
         custom_port: None,
+        custom_url: None,
         notes: String::new(),
     })
 }
@@ -1698,6 +1934,7 @@ mod tests {
             discovered_source: DiscoverySource::Manual,
             favorite: true,
             custom_port: Some(5173),
+            custom_url: None,
             notes: String::new(),
         }];
 
@@ -1719,6 +1956,7 @@ mod tests {
             discovered_source: DiscoverySource::NpxCache,
             favorite: false,
             custom_port: None,
+            custom_url: None,
             notes: String::new(),
         }];
 
@@ -1798,6 +2036,7 @@ mod tests {
             discovered_source: DiscoverySource::NpxCache,
             favorite: false,
             custom_port: None,
+            custom_url: None,
             notes: String::new(),
         }];
 
@@ -1895,5 +2134,18 @@ mod tests {
             strip_desktop_field_codes("\"/opt/My App/bin\" %f %i"),
             "'/opt/My App/bin'"
         );
+    }
+
+    #[test]
+    fn parses_help_output_for_default_port_and_target_url() {
+        let help_url = "Usage: lemond [OPTIONS]\n  --port PORT   HTTP server port (default: 13305)\n  Open http://127.0.0.1:13305/lemonade in your browser.";
+        let (port, url) = parse_help_for_port_and_url(help_url);
+        assert_eq!(port, Some(13305));
+        assert_eq!(url.as_deref(), Some("http://localhost:13305/lemonade"));
+
+        let help_flags = "Options:\n  --port <PORT>      Port to bind (defaults to 8080)\n  --base-path <DIR>  Base subpath (default: /ui)";
+        let (port2, url2) = parse_help_for_port_and_url(help_flags);
+        assert_eq!(port2, Some(8080));
+        assert_eq!(url2.as_deref(), Some("http://localhost:8080/ui"));
     }
 }

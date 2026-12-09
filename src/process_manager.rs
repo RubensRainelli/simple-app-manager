@@ -269,9 +269,21 @@ impl ProcessManager {
                 }
             }
 
-            let listening_ports = detect_listening_ports_for_pids(&tree_pids);
-            let primary_port = select_primary_http_port(&listening_ports, app.custom_port);
-            let primary_url = primary_port.map(|port| format!("http://localhost:{port}"));
+            let mut listening_ports = detect_listening_ports_for_pids(&tree_pids);
+            let configured_port = extract_port_override_from_args(app.kind.extra_args())
+                .or(app.custom_port)
+                .or_else(|| app.custom_url.as_deref().and_then(extract_port_from_url));
+            if let Some(cp) = configured_port {
+                if !listening_ports.contains(&cp) && crate::sequence::is_local_port_open(cp) {
+                    listening_ports.push(cp);
+                }
+            }
+            let primary_url = resolve_primary_url(
+                &listening_ports,
+                app.custom_port,
+                app.custom_url.as_deref(),
+                app.kind.extra_args(),
+            );
 
             running_states.insert(
                 app.id.clone(),
@@ -992,6 +1004,262 @@ pub fn select_primary_http_port(ports: &[u16], custom_port: Option<u16>) -> Opti
     ports.first().copied()
 }
 
+fn parse_nonzero_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+fn parse_host_or_port(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim().trim_matches(|c| c == '\'' || c == '"');
+    if let Some((_, p)) = trimmed.rsplit_once(':') {
+        parse_nonzero_port(p)
+    } else {
+        parse_nonzero_port(trimmed)
+    }
+}
+
+/// Extracts an explicit port override from CLI arguments (e.g. `--port 13305`, `-p=8080`, `--listen 0.0.0.0:13305`).
+/// Scans left-to-right so later flags override earlier ones.
+pub fn extract_port_override_from_args(args: &[String]) -> Option<u16> {
+    let mut found = None;
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].trim();
+        let lower = raw.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--port"
+                | "-p"
+                | "--http-port"
+                | "--server-port"
+                | "--listen-port"
+                | "--api-port"
+                | "--web-port"
+        ) {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(p) = parse_nonzero_port(next) {
+                    found = Some(p);
+                    i += 2;
+                    continue;
+                }
+            }
+        } else if matches!(
+            lower.as_str(),
+            "--listen" | "--bind" | "--addr" | "--address" | "-l" | "-b"
+        ) {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(p) = parse_host_or_port(next) {
+                    found = Some(p);
+                    i += 2;
+                    continue;
+                }
+            }
+        } else if let Some((flag, val)) = raw.split_once('=') {
+            let flag_lower = flag.trim().to_ascii_lowercase();
+            if matches!(
+                flag_lower.as_str(),
+                "--port"
+                    | "-p"
+                    | "--http-port"
+                    | "--server-port"
+                    | "--listen-port"
+                    | "--api-port"
+                    | "--web-port"
+                    | "port"
+            ) {
+                if let Some(p) = parse_nonzero_port(val) {
+                    found = Some(p);
+                }
+            } else if matches!(
+                flag_lower.as_str(),
+                "--listen" | "--bind" | "--addr" | "--address"
+            ) {
+                if let Some(p) = parse_host_or_port(val) {
+                    found = Some(p);
+                }
+            }
+        } else if raw.starts_with("-p")
+            && raw.len() > 2
+            && raw[2..].bytes().all(|b| b.is_ascii_digit())
+        {
+            if let Some(p) = parse_nonzero_port(&raw[2..]) {
+                found = Some(p);
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn split_url_authority(url: &str) -> (&str, &str, &str) {
+    let trimmed = url.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https://", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http://", r)
+    } else {
+        ("", trimmed)
+    };
+    let split_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    (scheme, &rest[..split_idx], &rest[split_idx..])
+}
+
+fn is_local_url(url: &str) -> bool {
+    let (_, authority, _) = split_url_authority(url);
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_part.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_part.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "0.0.0.0" | "::1"
+    )
+}
+
+/// Extracts an explicit TCP port from a URL string if present.
+pub fn extract_port_from_url(url: &str) -> Option<u16> {
+    let (_, authority, _) = split_url_authority(url);
+    if authority.is_empty() {
+        return None;
+    }
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if host_part.starts_with('[') {
+        let (_, port_part) = host_part.split_once("]:")?;
+        parse_nonzero_port(port_part)
+    } else {
+        let (_, port_part) = host_part.rsplit_once(':')?;
+        parse_nonzero_port(port_part)
+    }
+}
+
+/// Replaces or inserts `new_port` into `url`, preserving scheme, hostname, subpath, query, and fragment.
+pub fn replace_url_port(url: &str, new_port: u16) -> String {
+    let (scheme, authority, suffix) = split_url_authority(url);
+    let scheme = if scheme.is_empty() { "http://" } else { scheme };
+    let (userinfo, host_part) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+    let new_host_port = if let Some(stripped) = host_part.strip_prefix('[') {
+        let bracket_host = stripped.split(']').next().unwrap_or("");
+        format!("[{bracket_host}]:{new_port}")
+    } else {
+        let host = host_part.split(':').next().unwrap_or(host_part);
+        format!("{host}:{new_port}")
+    };
+    match userinfo {
+        Some(u) => format!("{scheme}{u}@{new_host_port}{suffix}"),
+        None => format!("{scheme}{new_host_port}{suffix}"),
+    }
+}
+
+fn normalize_url_input(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else if t.starts_with("localhost") || t.starts_with("127.0.0.1") || t.starts_with("[::1]") {
+        format!("http://{t}")
+    } else if t.starts_with('/') {
+        t.to_string()
+    } else {
+        format!("/{t}")
+    }
+}
+
+/// Resolves the active browser URL from live listening ports, preferred port, custom target URL/subpath, and CLI arg overrides.
+pub fn resolve_primary_url(
+    listening_ports: &[u16],
+    custom_port: Option<u16>,
+    custom_url: Option<&str>,
+    extra_args: &[String],
+) -> Option<String> {
+    let arg_port = extract_port_override_from_args(extra_args);
+    let normalized_url = custom_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_url_input);
+    let url_port = normalized_url
+        .as_deref()
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .and_then(extract_port_from_url);
+
+    let preferred_port = arg_port.or(custom_port).or(url_port);
+    let detected_port = select_primary_http_port(listening_ports, preferred_port);
+
+    if let Some(u) = normalized_url {
+        if u.starts_with("http://") || u.starts_with("https://") {
+            if !is_local_url(&u) {
+                return Some(u);
+            }
+            if listening_ports.is_empty() {
+                return None;
+            }
+            let effective_port = arg_port.or(detected_port).or(custom_port).or(url_port);
+            return Some(match effective_port {
+                Some(p) if url_port != Some(p) => replace_url_port(&u, p),
+                _ => u,
+            });
+        }
+        // Subpath such as `/lemonade`
+        if listening_ports.is_empty() {
+            return None;
+        }
+        let effective_port = arg_port.or(detected_port).or(custom_port)?;
+        return Some(format!("http://localhost:{effective_port}{u}"));
+    }
+
+    if listening_ports.is_empty() {
+        return None;
+    }
+    detected_port.map(|port| format!("http://localhost:{port}"))
+}
+
+/// Computes a non-live URL preview string and detected CLI argument port override for editor forms.
+pub fn preview_target_url(
+    custom_port: Option<u16>,
+    custom_url: Option<&str>,
+    extra_args: &[String],
+) -> Option<(String, Option<u16>)> {
+    let arg_port = extract_port_override_from_args(extra_args);
+    let normalized = custom_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_url_input);
+
+    match normalized {
+        Some(u) if u.starts_with("http://") || u.starts_with("https://") => {
+            if !is_local_url(&u) {
+                return Some((u, arg_port));
+            }
+            let url_port = extract_port_from_url(&u);
+            let effective_port = arg_port.or(custom_port).or(url_port);
+            let final_url = match effective_port {
+                Some(p) if url_port != Some(p) => replace_url_port(&u, p),
+                _ => u,
+            };
+            Some((final_url, arg_port))
+        }
+        Some(subpath) => {
+            let effective_port = arg_port.or(custom_port);
+            let preview = match effective_port {
+                Some(p) => format!("http://localhost:{p}{subpath}"),
+                None => format!("http://localhost:<port>{subpath}"),
+            };
+            Some((preview, arg_port))
+        }
+        None => arg_port
+            .or(custom_port)
+            .map(|p| (format!("http://localhost:{p}"), arg_port)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,6 +1344,7 @@ mod tests {
             discovered_source: crate::models::DiscoverySource::AppImageFolder,
             favorite: false,
             custom_port: None,
+            custom_url: None,
             notes: String::new(),
         };
 
@@ -1129,6 +1398,7 @@ mod tests {
             discovered_source: crate::models::DiscoverySource::SystemLauncher,
             favorite: false,
             custom_port: None,
+            custom_url: None,
             notes: String::new(),
         };
 
@@ -1219,6 +1489,7 @@ mod tests {
             discovered_source: crate::models::DiscoverySource::Manual,
             favorite: false,
             custom_port: Some(8000),
+            custom_url: None,
             notes: String::new(),
         };
 
@@ -1257,6 +1528,7 @@ mod tests {
             discovered_source: crate::models::DiscoverySource::Manual,
             favorite: false,
             custom_port: None,
+            custom_url: None,
             notes: String::new(),
         };
 
@@ -1317,5 +1589,87 @@ mod tests {
             .listening_ports
             .push(8080);
         assert!(snapshots_meaningfully_differ(&prev, &next_port, false));
+    }
+
+    #[test]
+    fn extracts_port_override_from_cli_args() {
+        assert_eq!(
+            extract_port_override_from_args(&["serve".into(), "--port".into(), "13305".into()]),
+            Some(13305)
+        );
+        assert_eq!(
+            extract_port_override_from_args(&["--http-port=9090".into()]),
+            Some(9090)
+        );
+        assert_eq!(
+            extract_port_override_from_args(&["--listen".into(), "0.0.0.0:8888".into()]),
+            Some(8888)
+        );
+        assert_eq!(
+            extract_port_override_from_args(&["-p3001".into()]),
+            Some(3001)
+        );
+        // Last override wins
+        assert_eq!(
+            extract_port_override_from_args(&[
+                "--port".into(),
+                "8000".into(),
+                "--port".into(),
+                "13305".into(),
+            ]),
+            Some(13305)
+        );
+        assert_eq!(
+            extract_port_override_from_args(&["serve".into(), "--host".into(), "127.0.0.1".into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_custom_url_with_subpath_and_port_override() {
+        // Full URL with subpath & matching port
+        assert_eq!(
+            resolve_primary_url(
+                &[13305],
+                None,
+                Some("http://localhost:13305/lemonade"),
+                &["serve".into()],
+            ),
+            Some("http://localhost:13305/lemonade".to_string())
+        );
+
+        // CLI argument `--port 14000` overrides both custom_port and port inside custom_url while keeping `/lemonade`
+        assert_eq!(
+            resolve_primary_url(
+                &[14000],
+                Some(8000),
+                Some("http://localhost:13305/lemonade"),
+                &["serve".into(), "--port".into(), "14000".into()],
+            ),
+            Some("http://localhost:14000/lemonade".to_string())
+        );
+
+        // Relative subpath uses detected listening port or args override
+        assert_eq!(
+            resolve_primary_url(&[13305], None, Some("/lemonade"), &["--port=13305".into()],),
+            Some("http://localhost:13305/lemonade".to_string())
+        );
+
+        // Waiting while local app hasn't bound any port yet returns None (unless external URL)
+        assert_eq!(
+            resolve_primary_url(
+                &[],
+                Some(13305),
+                Some("http://localhost:13305/lemonade"),
+                &[]
+            ),
+            None
+        );
+
+        // Editor preview formats subpath-only inputs with preferred port or arg override
+        assert_eq!(
+            preview_target_url(Some(13305), Some("/lemonade"), &[]),
+            Some(("http://localhost:13305/lemonade".to_string(), None))
+        );
     }
 }
