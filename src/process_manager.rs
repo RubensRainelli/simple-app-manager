@@ -395,6 +395,7 @@ pub fn extract_token_param_from_cmdline(pid: u32) -> Option<String> {
     extract_token_from_args(&args)
 }
 
+#[cfg(target_os = "linux")]
 fn append_token_query(url: &str, token: &str) -> String {
     if is_url_token_param(url) {
         return url.to_string();
@@ -903,6 +904,7 @@ impl ProcessManager {
                 .and_then(|guard| guard.get(&app.id).cloned())
                 .map(|(_, score, url)| (score, url));
 
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut primary_url = resolve_primary_url_with_runtime(
                 &listening_ports,
                 app.custom_port,

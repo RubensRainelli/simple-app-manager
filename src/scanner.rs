@@ -1598,6 +1598,7 @@ pub fn scan_pip_apps(extra_pip_dirs: &[PathBuf]) -> Vec<ManagedApp> {
     let home = UserDirs::new().map(|u| u.home_dir().to_path_buf());
 
     // 1. User pip site-packages ↔ scripts dir
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(h) = &home {
         #[cfg(target_os = "linux")]
         {
