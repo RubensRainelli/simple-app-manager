@@ -88,6 +88,8 @@ This project is licensed under the **Personal and Educational Free License (PEF 
 
 Please read the full [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md) files (and the official specification at [`pefl-license-spec`](https://github.com/RubensRainelli/pefl-license-spec)) for details.
 
+**Privacy Policy:** Zero telemetry, no personal data collection, and optional/user-initiated network requests only. Read [`PRIVACY.md`](PRIVACY.md) (or the [live Privacy Policy page](https://rubensrainelli.github.io/simple-app-manager/privacy)).
+
 ### Author's Contact Details:
 - **Author:** Rubens Rainelli
 - **Email:** rubens@rainelli.it
@@ -175,6 +177,8 @@ Questo progetto è distribuito sotto la licenza **Personal and Educational Free 
 * **🔴 Uso Aziendale e Business:** **SEVERAMENTE VIETATO** senza autorizzazione scritta e pagamento della relativa fee concordata con l'autore. Questo include l'uso su macchine aziendali, server, ambienti di lavoro, nonché da parte di enti di culto e organizzazioni religiose.
 
 Si prega di leggere i file completi [`LICENSE`](LICENSE), [`LICENSE.it`](LICENSE.it), [`NOTICE.md`](NOTICE.md) e [`NOTICE_IT.md`](NOTICE_IT.md) (e la specifica ufficiale su [`pefl-license-spec`](https://github.com/RubensRainelli/pefl-license-spec)) per tutti i dettagli.
+
+**Informativa sulla Privacy:** Zero telemetria, nessuna raccolta di dati personali e richieste di rete solo opzionali/su richiesta dell'utente. Leggi [`PRIVACY.md`](PRIVACY.md) (oppure la [pagina live dell'Informativa sulla Privacy](https://rubensrainelli.github.io/simple-app-manager/privacy)).
 
 ### Contatti dell'Autore:
 - **Autore:** Rubens Rainelli

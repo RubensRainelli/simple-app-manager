@@ -21,6 +21,7 @@
 - **[Process & Port Detection (`process-and-port-detection.md`)](process-and-port-detection.md)** — Unix process groups & child reaper, multi-root AppImage matching, Linux PSS/RSS memory reporting, runtime URL+token detection, and Stop vs Force Kill.
 - **[Localization & UI (`i18n-and-ui.md`)](i18n-and-ui.md)** — Compile-time EN/IT localization, UI scaling, top-bar Tray/Min/Quit controls, inline field hints, and cross-platform System Tray / Menu Bar with graceful fallback.
 - **[Contributing & CI/CD (`contributing-and-ci.md`)](contributing-and-ci.md)** — Local checks, test suite coverage, and GitHub Actions workflows.
+- **[Privacy Policy (`privacy.md`)](privacy.md)** — Zero telemetry, local-only data processing, and optional network requests ([live page](https://rubensrainelli.github.io/simple-app-manager/privacy)).
 
 ---
 
@@ -38,3 +39,4 @@
 - **[Processi e Porte (`process-and-port-detection.md`)](process-and-port-detection.md)** — Process group Unix e reaper, matching multi-root AppImage, RAM PSS/RSS Linux, rilevamento URL+token in memoria e `Stop` vs `Force Kill`.
 - **[Multilingua e Interfaccia (`i18n-and-ui.md`)](i18n-and-ui.md)** — Localizzazione EN/IT, scala UI, controlli Tray/Riduci/Esci, mini-spiegazioni contestuali e System Tray / Barra dei Menu con fallback sicuro.
 - **[Contribuire e CI/CD (`contributing-and-ci.md`)](contributing-and-ci.md)** — Test locali, regole PEFL e pipeline GitHub Actions.
+- **[Informativa sulla Privacy (`privacy.md`)](privacy.md)** — Zero telemetria, elaborazione solo locale e richieste di rete opzionali ([pagina live](https://rubensrainelli.github.io/simple-app-manager/privacy)).
