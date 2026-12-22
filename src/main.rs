@@ -18,75 +18,73 @@
     windows_subsystem = "windows"
 )]
 
-use std::sync::Arc;
+use std::path::PathBuf;
 
-use simple_app_manager::i18n::{resolve_language, t, TextKey};
-use simple_app_manager::storage::Storage;
-use simple_app_manager::tray::{TrayHandle, TrayStateSnapshot};
-use simple_app_manager::ui::icons::window_icon_data;
-use simple_app_manager::ui::SimpleAppManagerApp;
+use simple_app_manager::daemon::{
+    run_linux_tray_daemon, try_activate_existing_daemon, DaemonRunOutcome, UiWindowMode,
+};
+use simple_app_manager::ui::{run_app, UiStartOptions};
+use simple_app_manager::updater::CURRENT_APP_VERSION;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
-            "Simple App Manager {} (PEFL v1.0 — Copyright (c) 2026 Rubens Rainelli)",
-            env!("CARGO_PKG_VERSION")
+            "Simple App Manager {CURRENT_APP_VERSION} (PEFL v1.0 — Copyright (c) 2026 Rubens Rainelli)"
         );
         return Ok(());
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Simple App Manager {}\n\
+            "Simple App Manager {CURRENT_APP_VERSION}\n\
              Repository: https://github.com/RubensRainelli/simple-app-manager\n\
              License: Personal and Educational Free License (PEFL v1.0)\n\
              Spec: https://github.com/RubensRainelli/pefl-license-spec\n\n\
-             USAGE:\n  simple-app-manager [--version | --help]\n",
-            env!("CARGO_PKG_VERSION")
+             USAGE:\n  simple-app-manager [--quick-list] [--standalone] [--version | --help]\n\n\
+             OPTIONS:\n  --quick-list   Open directly in the compact Quick List view\n  --standalone   Run GUI + tray in a single process (bypass Linux tray daemon)\n  --version, -V  Print version and license notice\n  --help, -h     Show this help message\n"
         );
         return Ok(());
     }
 
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let storage = Storage::new().expect("Unable to initialize Simple App Manager data directories");
-    let config = storage.load_config();
-    let lang = resolve_language(config.language);
-
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(t(lang, TextKey::AppTitle))
-            .with_inner_size([1040.0, 720.0])
-            .with_min_inner_size([360.0, 420.0])
-            .with_icon(Arc::new(window_icon_data())),
-        depth_buffer: 0,
-        stencil_buffer: 0,
-        multisampling: 0,
-        ..Default::default()
+    let standalone = args.iter().any(|a| a == "--standalone");
+    let mut mode = if args.iter().any(|a| a == "--quick-list") {
+        UiWindowMode::Quick
+    } else {
+        UiWindowMode::Full
     };
 
-    eframe::run_native(
-        "Simple App Manager",
-        native_options,
-        Box::new(move |cc| {
-            let (tray, tray_rx, tray_fallback_reason) = TrayHandle::spawn(
-                TrayStateSnapshot {
-                    language: lang,
-                    window_visible: true,
-                    quick_list_open: false,
-                    running_apps: Vec::new(),
-                },
-                cc.egui_ctx.clone(),
-            );
+    let mut ui_mode_flag: Option<UiWindowMode> = None;
+    let mut daemon_sock: Option<PathBuf> = None;
+    for arg in &args[1..] {
+        if let Some(val) = arg.strip_prefix("--ui-mode=") {
+            ui_mode_flag = UiWindowMode::from_flag(val);
+        } else if let Some(val) = arg.strip_prefix("--daemon-sock=") {
+            if !val.trim().is_empty() {
+                daemon_sock = Some(PathBuf::from(val));
+            }
+        }
+    }
 
-            Ok(Box::new(SimpleAppManagerApp::new(
-                cc,
-                storage,
-                config,
-                tray,
-                tray_rx,
-                tray_fallback_reason,
-            )))
-        }),
-    )
+    if let (Some(child_mode), Some(sock)) = (ui_mode_flag, daemon_sock) {
+        return run_app(UiStartOptions::daemon_child(child_mode, sock));
+    }
+    if let Some(m) = ui_mode_flag {
+        mode = m;
+    }
+
+    #[cfg(target_os = "linux")]
+    if !standalone {
+        if try_activate_existing_daemon(mode) {
+            return Ok(());
+        }
+        match run_linux_tray_daemon(mode) {
+            DaemonRunOutcome::ExitedCleanly => return Ok(()),
+            DaemonRunOutcome::FallbackToStandalone => {}
+        }
+    }
+
+    let _ = standalone;
+    run_app(UiStartOptions::standalone(mode))
 }

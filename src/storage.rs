@@ -233,6 +233,8 @@ mod tests {
             language: LanguagePreference::It,
             close_to_tray: false,
             pefl_accepted_at: Some(1_800_000_123),
+            ui_scale_percent: 125,
+            extra_pip_dirs: vec![PathBuf::from("/tmp/pip-bin")],
             ..Default::default()
         };
         cfg.appimage_folders.push(PathBuf::from("/tmp/apps"));
@@ -240,6 +242,15 @@ mod tests {
         storage.save_config(&cfg).unwrap();
         let loaded = storage.load_config();
         assert_eq!(loaded, cfg);
+        assert_eq!(loaded.ui_scale_percent, 125);
+        assert_eq!(loaded.extra_pip_dirs, vec![PathBuf::from("/tmp/pip-bin")]);
+        assert_eq!(loaded.clamped_ui_scale_percent(), 125);
+
+        let legacy_toml = "close_to_tray = true\n";
+        fs::write(storage.config_path(), legacy_toml).unwrap();
+        let legacy_loaded = storage.load_config();
+        assert_eq!(legacy_loaded.ui_scale_percent, 100);
+        assert!(legacy_loaded.extra_pip_dirs.is_empty());
     }
 
     #[test]
@@ -271,11 +282,62 @@ mod tests {
             custom_port: Some(5173),
             custom_url: None,
             notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
         };
 
-        storage.save_apps(std::slice::from_ref(&app)).unwrap();
+        let pip_app = ManagedApp {
+            id: "pip:pipx:open-webui".to_string(),
+            name: "Open WebUI".to_string(),
+            description: "Self-hosted AI UI".to_string(),
+            kind: AppKind::PipApp {
+                package: "open-webui".to_string(),
+                executable: PathBuf::from("/home/user/.local/bin/open-webui"),
+                installer: crate::models::PipInstallerKind::Pipx,
+                extra_args: vec!["serve".to_string()],
+                working_dir: Some(PathBuf::from("/home/user")),
+                run_in_terminal: false,
+            },
+            launcher: None,
+            icon_path: None,
+            update: UpdateConfig::default(),
+            discovered_source: DiscoverySource::PipPackage,
+            favorite: false,
+            custom_port: Some(8080),
+            custom_url: None,
+            notes: String::new(),
+            clean_library_env: Some(true),
+            custom_env_vars: vec!["PORT=8080".to_string(), "FOO=bar".to_string()],
+            linux_png_icon_fallback: true,
+        };
+
+        let apps = vec![app, pip_app];
+        storage.save_apps(&apps).unwrap();
         let loaded = storage.load_apps();
-        assert_eq!(loaded, vec![app]);
+        assert_eq!(loaded, apps);
+        assert_eq!(loaded[1].clean_library_env, Some(true));
+        assert!(loaded[1].effective_clean_library_env());
+        assert_eq!(
+            loaded[1].custom_env_vars,
+            vec!["PORT=8080".to_string(), "FOO=bar".to_string()]
+        );
+        assert!(loaded[1].linux_png_icon_fallback);
+        assert!(loaded[1].can_update());
+
+        // Backwards compatibility: v0.2.x JSON without v0.3.0 fields loads with defaults.
+        let legacy_json = r#"[{
+            "id": "legacy:app",
+            "name": "Legacy",
+            "kind": { "AppImage": { "path": "/tmp/legacy.AppImage" } }
+        }]"#;
+        fs::write(storage.apps_path(), legacy_json).unwrap();
+        let legacy_apps = storage.load_apps();
+        assert_eq!(legacy_apps.len(), 1);
+        assert_eq!(legacy_apps[0].clean_library_env, None);
+        assert!(legacy_apps[0].effective_clean_library_env());
+        assert!(legacy_apps[0].custom_env_vars.is_empty());
+        assert!(!legacy_apps[0].linux_png_icon_fallback);
 
         storage.write_pid_file("vite", 4242).unwrap();
         let pids = storage.read_pid_files();

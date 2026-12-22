@@ -15,10 +15,16 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+use sysinfo::{
+    Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System, UpdateKind,
+};
 
 use crate::launcher::make_executable;
 use crate::models::{
@@ -31,19 +37,479 @@ const PREFERRED_WEB_PORTS: &[u16] = &[
     3000, 5173, 8080, 8000, 4173, 4200, 8888, 7860, 11434, 8081, 3001, 5000, 9000, 4000, 80,
 ];
 
-fn process_refresh_kind() -> ProcessRefreshKind {
-    ProcessRefreshKind::nothing()
+/// AppImage runtime environment variables that must always be stripped from child processes.
+pub const APPIMAGE_ENV_KEYS: &[&str] = &["APPIMAGE", "APPDIR", "OWD", "ARGV0"];
+
+/// Host library/toolkit override variables stripped when `clean_library_env` is enabled.
+pub const LIBRARY_ENV_KEYS: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "GTK_PATH",
+    "GTK_IM_MODULE_FILE",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GDK_PIXBUF_MODULEDIR",
+    "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "GSETTINGS_SCHEMA_DIR",
+    "GIO_MODULE_DIR",
+];
+
+const URL_SCAN_MAX_BYTES: usize = 64 * 1024;
+const URL_SCAN_MAX_SECS: u64 = 60;
+const PIPE_CHUNK_BYTES: usize = 4096;
+const MAX_LINE_BYTES: usize = 4096;
+
+fn process_refresh_kind(include_cpu: bool) -> ProcessRefreshKind {
+    let kind = ProcessRefreshKind::nothing()
         .with_memory()
-        .with_cpu()
-        .with_exe(UpdateKind::OnlyIfNotSet)
-        .with_cmd(UpdateKind::OnlyIfNotSet)
+        .with_exe(UpdateKind::Always)
+        .with_cmd(UpdateKind::Always);
+    if include_cpu {
+        kind.with_cpu()
+    } else {
+        kind
+    }
+}
+
+/// Returns `true` only for live, non-zombie, top-level TGID processes (excludes Linux threads).
+#[inline]
+fn is_live_process(proc_info: &sysinfo::Process) -> bool {
+    proc_info.status() != ProcessStatus::Zombie && proc_info.thread_kind().is_none()
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Parses custom environment override lines into `(sets, unsets)`.
+/// Supports `KEY=VALUE` (set), `-KEY` (unset), and `unset KEY` (unset).
+/// Empty lines, `#` comments, and invalid variable names are ignored.
+pub fn parse_custom_env_entries(entries: &[String]) -> (Vec<(String, String)>, Vec<String>) {
+    let mut sets = Vec::new();
+    let mut unsets = Vec::new();
+
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("unset ") {
+            let key = rest.trim();
+            if is_valid_env_key(key) {
+                unsets.push(key.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            if !rest.contains('=') {
+                let key = rest.trim();
+                if is_valid_env_key(key) {
+                    unsets.push(key.to_string());
+                }
+                continue;
+            }
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if is_valid_env_key(key) {
+                sets.push((key.to_string(), v.to_string()));
+            }
+        }
+    }
+
+    (sets, unsets)
+}
+
+/// Strips AppImage runtime variables, optionally strips host library overrides, and applies custom env overrides.
+pub fn apply_clean_env_to_command(
+    cmd: &mut Command,
+    clean_library_env: bool,
+    custom_env: &[String],
+) {
+    for &key in APPIMAGE_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    if clean_library_env {
+        for &key in LIBRARY_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+    }
+    let (sets, unsets) = parse_custom_env_entries(custom_env);
+    for key in unsets {
+        cmd.env_remove(key);
+    }
+    for (key, value) in sets {
+        cmd.env(key, value);
+    }
+}
+
+/// Parses `Pss:` (in KiB) from `/proc/<pid>/smaps_rollup` content and returns bytes.
+pub fn parse_smaps_rollup_pss_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Reads Linux Proportional Set Size (PSS) in bytes from `/proc/<pid>/smaps_rollup`.
+#[cfg(target_os = "linux")]
+pub fn read_linux_process_pss_bytes(pid: u32) -> Option<u64> {
+    let content = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    parse_smaps_rollup_pss_bytes(&content)
+}
+
+/// Asks glibc to return freed heap pages to the OS when idle (no-op on non-glibc targets).
+pub fn trim_process_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Strips ANSI CSI (`\x1b[...`) and OSC (`\x1b]...\x07` or `\x1b]...\x1b\\`) escape sequences.
+pub fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                // CSI sequence terminates with a byte in 0x40..=0x7E
+                for c in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                // OSC sequence terminates with BEL (\x07) or ST (\x1b\\)
+                while let Some(c) = chars.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some(c) if ('\x40'..='\x5f').contains(&c) => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+fn is_url_token_param(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    const TOKEN_KEYS: &[&str] = &[
+        "token=",
+        "access_token=",
+        "auth=",
+        "key=",
+        "secret=",
+        "password=",
+        "code=",
+    ];
+    TOKEN_KEYS.iter().any(|k| {
+        if let Some(idx) = lower.find(k) {
+            if idx == 0 {
+                return true;
+            }
+            let prev = lower.as_bytes()[idx - 1];
+            matches!(prev, b'?' | b'&' | b'#' | b';' | b'/')
+        } else {
+            false
+        }
+    })
+}
+
+fn score_local_url(url: &str) -> u8 {
+    if is_url_token_param(url) {
+        return 3;
+    }
+    let (_, _, suffix) = split_url_authority(url);
+    if suffix.is_empty() || suffix == "/" {
+        1
+    } else {
+        2
+    }
+}
+
+fn normalize_local_url_host(url: &str) -> Option<String> {
+    let (scheme, authority, suffix) = split_url_authority(url);
+    if scheme != "http://" && scheme != "https://" {
+        return None;
+    }
+    let (userinfo, host_part) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+    let (norm_host, port) = if let Some(rest) = host_part.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if addr != "::1" {
+            return None;
+        }
+        let port_str = after.strip_prefix(':')?;
+        let port = parse_nonzero_port(port_str)?;
+        ("[::1]", port)
+    } else {
+        let (host, port_str) = host_part.rsplit_once(':')?;
+        let port = parse_nonzero_port(port_str)?;
+        let h_lower = host.to_ascii_lowercase();
+        match h_lower.as_str() {
+            "localhost" | "127.0.0.1" | "0.0.0.0" => ("localhost", port),
+            _ => return None,
+        }
+    };
+
+    Some(match userinfo {
+        Some(u) => format!("{scheme}{u}@{norm_host}:{port}{suffix}"),
+        None => format!("{scheme}{norm_host}:{port}{suffix}"),
+    })
+}
+
+/// Extracts the highest-priority local HTTP(S) URL from a single stdout/stderr line.
+/// Strips ANSI codes and normalizes `0.0.0.0`/`127.0.0.1` to `localhost`.
+/// Scores: `3` = token-like parameter, `2` = non-root path or query/fragment, `1` = bare root.
+pub fn extract_local_url_from_line(line: &str) -> Option<(u8, String)> {
+    let cleaned = strip_ansi_codes(line);
+    let mut best: Option<(u8, String)> = None;
+    let mut search_from = 0usize;
+
+    while search_from < cleaned.len() {
+        let slice = &cleaned[search_from..];
+        let http_pos = slice.find("http://");
+        let https_pos = slice.find("https://");
+        let rel = match (http_pos, https_pos) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let start = search_from + rel;
+        let candidate_tail = &cleaned[start..];
+        let scheme_len = if candidate_tail.starts_with("https://") {
+            8
+        } else {
+            7
+        };
+
+        let mut end = scheme_len;
+        let mut in_ipv6_brackets = false;
+        for (off, ch) in candidate_tail[scheme_len..].char_indices() {
+            if off == 0 && ch == '[' {
+                in_ipv6_brackets = true;
+                end = scheme_len + off + ch.len_utf8();
+                continue;
+            }
+            if in_ipv6_brackets {
+                end = scheme_len + off + ch.len_utf8();
+                if ch == ']' {
+                    in_ipv6_brackets = false;
+                }
+                continue;
+            }
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '"' | '\'' | '<' | '>' | ')' | '`' | ',' | ';')
+            {
+                break;
+            }
+            if ch == ']' {
+                break;
+            }
+            end = scheme_len + off + ch.len_utf8();
+        }
+
+        let raw_url = candidate_tail[..end].trim_end_matches(['.', ',', ';', ')', ']', '\'', '"']);
+        if let Some(norm) = normalize_local_url_host(raw_url) {
+            let score = score_local_url(&norm);
+            let replace = match &best {
+                None => true,
+                Some((prev_score, _)) => score > *prev_score,
+            };
+            if replace {
+                best = Some((score, norm));
+            }
+        }
+
+        search_from = start + end.max(scheme_len);
+    }
+
+    best
+}
+
+/// Extracts `--token=<val>` or `--token <val>` from a process argument list.
+pub fn extract_token_from_args(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].trim();
+        if let Some(val) = raw.strip_prefix("--token=") {
+            let t = val.trim().trim_matches(|c| c == '\'' || c == '"');
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        } else if raw == "--token" {
+            if let Some(next) = args.get(i + 1) {
+                let t = next.trim().trim_matches(|c| c == '\'' || c == '"');
+                if !t.is_empty() && !t.starts_with('-') {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Fallback for externally launched processes on Linux: checks `/proc/<pid>/cmdline` for `--token`.
+#[cfg(target_os = "linux")]
+pub fn extract_token_param_from_cmdline(pid: u32) -> Option<String> {
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = bytes
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| std::str::from_utf8(part).ok())
+        .map(ToString::to_string)
+        .collect();
+    extract_token_from_args(&args)
+}
+
+fn append_token_query(url: &str, token: &str) -> String {
+    if is_url_token_param(url) {
+        return url.to_string();
+    }
+    let (base, fragment) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let sep = if base.contains('?') { '&' } else { '?' };
+    match fragment {
+        Some(f) => format!("{base}{sep}token={token}#{f}"),
+        None => format!("{base}{sep}token={token}"),
+    }
+}
+
+type DetectedUrlStore = Arc<Mutex<HashMap<String, (u32, u8, String)>>>;
+
+fn spawn_pipe_drain_thread<R: Read + Send + 'static>(
+    mut reader: R,
+    app_id: String,
+    pid: u32,
+    store: DetectedUrlStore,
+) {
+    let _ = thread::Builder::new()
+        .name(format!("sam-drain-{pid}"))
+        .spawn(move || {
+            let mut buf = [0u8; PIPE_CHUNK_BYTES];
+            let mut line_buf = Vec::new();
+            let mut total_bytes: usize = 0;
+            let started = Instant::now();
+            let mut scanning = true;
+
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => {
+                        if scanning && !line_buf.is_empty() {
+                            let line = String::from_utf8_lossy(&line_buf);
+                            record_detected_url(&store, &app_id, pid, &line);
+                        }
+                        break;
+                    }
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+
+                if !scanning {
+                    // Drain silently until EOF with zero allocations so children never receive SIGPIPE.
+                    continue;
+                }
+
+                total_bytes = total_bytes.saturating_add(n);
+                for &b in &buf[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !line_buf.is_empty() {
+                            let line = String::from_utf8_lossy(&line_buf);
+                            if record_detected_url(&store, &app_id, pid, &line) == Some(3) {
+                                scanning = false;
+                                line_buf.clear();
+                                line_buf.shrink_to_fit();
+                                break;
+                            }
+                            line_buf.clear();
+                        }
+                    } else if line_buf.len() < MAX_LINE_BYTES {
+                        line_buf.push(b);
+                    }
+                }
+
+                if scanning
+                    && (total_bytes >= URL_SCAN_MAX_BYTES
+                        || started.elapsed() >= Duration::from_secs(URL_SCAN_MAX_SECS))
+                {
+                    if !line_buf.is_empty() {
+                        let line = String::from_utf8_lossy(&line_buf);
+                        record_detected_url(&store, &app_id, pid, &line);
+                    }
+                    scanning = false;
+                    line_buf.clear();
+                    line_buf.shrink_to_fit();
+                }
+            }
+        });
+}
+
+fn record_detected_url(store: &DetectedUrlStore, app_id: &str, pid: u32, line: &str) -> Option<u8> {
+    let (score, url) = extract_local_url_from_line(line)?;
+    if let Ok(mut guard) = store.lock() {
+        let should_update = match guard.get(app_id) {
+            None => true,
+            Some((prev_pid, prev_score, prev_url)) => {
+                *prev_pid != pid
+                    || score > *prev_score
+                    || (score == 3 && score == *prev_score && *prev_url != url)
+            }
+        };
+        if should_update {
+            guard.insert(app_id.to_string(), (pid, score, url));
+        }
+    }
+    Some(score)
+}
+
+#[cfg(unix)]
+fn current_process_group_id() -> u32 {
+    unsafe { libc::getpgrp().max(0) as u32 }
 }
 
 /// Tracks launched processes, scans system process trees, detects local TCP ports, and handles Stop/Kill.
 pub struct ProcessManager {
     system: System,
     tracked_pids: HashMap<String, u32>,
+    tracked_pgids: HashMap<String, u32>,
     pid_dir: PathBuf,
+    detected_runtime_urls: DetectedUrlStore,
 }
 
 impl ProcessManager {
@@ -51,7 +517,9 @@ impl ProcessManager {
         Self {
             system: System::new(),
             tracked_pids: HashMap::new(),
+            tracked_pgids: HashMap::new(),
             pid_dir,
+            detected_runtime_urls: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -118,6 +586,50 @@ impl ProcessManager {
                 }
                 c
             }
+            AppKind::PipApp {
+                package,
+                executable,
+                extra_args,
+                working_dir,
+                run_in_terminal,
+                ..
+            } => {
+                let resolved = if executable.is_file() {
+                    executable.clone()
+                } else {
+                    let check = crate::scanner::verify_cli_command(
+                        &executable.to_string_lossy(),
+                        enriched_path,
+                    );
+                    if !check.available {
+                        return Err(format!(
+                            "Python app '{}' executable not found: {} ({})",
+                            package,
+                            executable.display(),
+                            check.detail
+                        ));
+                    }
+                    check.resolved_path.unwrap_or_else(|| executable.clone())
+                };
+                is_terminal_app = *run_in_terminal;
+                if *run_in_terminal {
+                    build_terminal_command(
+                        &resolved,
+                        extra_args,
+                        working_dir.as_deref(),
+                        enriched_path,
+                    )?
+                } else {
+                    let mut c = Command::new(&resolved);
+                    c.args(extra_args);
+                    if let Some(wd) = working_dir {
+                        if wd.is_dir() {
+                            c.current_dir(wd);
+                        }
+                    }
+                    c
+                }
+            }
             AppKind::CliCommand {
                 command,
                 extra_args,
@@ -155,14 +667,31 @@ impl ProcessManager {
             }
         };
 
-        cmd.env("PATH", enriched_path)
-            .env_remove("APPIMAGE")
-            .env_remove("APPDIR")
-            .env_remove("OWD")
-            .env_remove("ARGV0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.env("PATH", enriched_path);
+        apply_clean_env_to_command(
+            &mut cmd,
+            app.effective_clean_library_env(),
+            &app.custom_env_vars,
+        );
+
+        cmd.stdin(Stdio::null());
+        if is_terminal_app {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            let (sets, unsets) = parse_custom_env_entries(&app.custom_env_vars);
+            let touches_unbuffered = sets.iter().any(|(k, _)| k == "PYTHONUNBUFFERED")
+                || unsets.iter().any(|k| k == "PYTHONUNBUFFERED");
+            if !touches_unbuffered {
+                cmd.env("PYTHONUNBUFFERED", "1");
+            }
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         #[cfg(target_os = "windows")]
         {
@@ -175,15 +704,48 @@ impl ProcessManager {
                 CREATE_NO_WINDOW
             });
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = is_terminal_app;
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed starting '{}': {e}", app.name))?;
         let pid = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        // Clear any stale URL captured from a previous run of this app
+        if let Ok(mut guard) = self.detected_runtime_urls.lock() {
+            guard.remove(&app.id);
+        }
+
+        if let Some(out) = stdout {
+            spawn_pipe_drain_thread(
+                out,
+                app.id.clone(),
+                pid,
+                Arc::clone(&self.detected_runtime_urls),
+            );
+        }
+        if let Some(err) = stderr {
+            spawn_pipe_drain_thread(
+                err,
+                app.id.clone(),
+                pid,
+                Arc::clone(&self.detected_runtime_urls),
+            );
+        }
+
+        // Always reap spawned Child handles so zero zombie processes are left behind.
+        let _ = thread::Builder::new()
+            .name(format!("sam-reap-{pid}"))
+            .spawn(move || {
+                let _ = child.wait();
+            });
 
         self.tracked_pids.insert(app.id.clone(), pid);
+        #[cfg(unix)]
+        {
+            self.tracked_pgids.insert(app.id.clone(), pid);
+        }
         let _ = fs::create_dir_all(&self.pid_dir);
         let pid_path = self.pid_dir.join(format!("{}.pid", app.slug()));
         let _ = atomic_write(&pid_path, format!("{pid}\n").as_bytes());
@@ -196,21 +758,37 @@ impl ProcessManager {
         &mut self,
         apps: &[ManagedApp],
     ) -> HashMap<String, RunningAppState> {
+        self.refresh_running_states_with_options(apps, true)
+    }
+
+    /// Scans system processes with optional CPU sampling (set `include_cpu = false` when hidden/idle).
+    pub fn refresh_running_states_with_options(
+        &mut self,
+        apps: &[ManagedApp],
+        include_cpu: bool,
+    ) -> HashMap<String, RunningAppState> {
         if apps.is_empty() {
             self.tracked_pids.clear();
+            self.tracked_pgids.clear();
+            if let Ok(mut guard) = self.detected_runtime_urls.lock() {
+                guard.clear();
+            }
             self.clear_cached_system();
             return HashMap::new();
         }
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            process_refresh_kind(),
+            process_refresh_kind(include_cpu),
         );
         let procs = self.system.processes();
 
-        // Build parent -> children map for BFS descendant tree discovery
+        // Build parent -> children map excluding zombies and Linux threads
         let mut parent_to_children: HashMap<u32, Vec<u32>> = HashMap::new();
         for (pid, proc_info) in procs {
+            if !is_live_process(proc_info) {
+                continue;
+            }
             if let Some(parent) = proc_info.parent() {
                 parent_to_children
                     .entry(parent.as_u32())
@@ -221,28 +799,33 @@ impl ProcessManager {
 
         let pid_files = read_pid_files_from_dir(&self.pid_dir);
 
-        // Prune dead tracked PIDs
+        // Prune dead or zombie tracked PIDs
         self.tracked_pids
-            .retain(|_, pid| procs.contains_key(&Pid::from_u32(*pid)));
+            .retain(|_, pid| procs.get(&Pid::from_u32(*pid)).is_some_and(is_live_process));
+        self.tracked_pgids
+            .retain(|id, _| self.tracked_pids.contains_key(id));
 
         let mut running_states = HashMap::new();
 
         for app in apps {
             let slug = app.slug();
             let mut started_by_manager = false;
-            let mut root_pid: Option<u32> = None;
+            let mut tracked_root: Option<u32> = None;
 
             if let Some(&pid) = self.tracked_pids.get(&app.id) {
-                if procs.contains_key(&Pid::from_u32(pid)) {
-                    root_pid = Some(pid);
+                if procs.get(&Pid::from_u32(pid)).is_some_and(is_live_process) {
+                    tracked_root = Some(pid);
                     started_by_manager = true;
                 }
             }
 
-            if root_pid.is_none() {
+            if tracked_root.is_none() {
                 if let Some(&file_pid) = pid_files.get(&slug) {
-                    if procs.contains_key(&Pid::from_u32(file_pid)) {
-                        root_pid = Some(file_pid);
+                    if procs
+                        .get(&Pid::from_u32(file_pid))
+                        .is_some_and(is_live_process)
+                    {
+                        tracked_root = Some(file_pid);
                         started_by_manager = true;
                         self.tracked_pids.insert(app.id.clone(), file_pid);
                     } else {
@@ -251,21 +834,55 @@ impl ProcessManager {
                 }
             }
 
-            if root_pid.is_none() {
-                root_pid = find_heuristic_root_pid(app, procs);
+            let heuristic_roots = find_heuristic_root_pids(app, procs);
+            let mut roots: Vec<u32> = Vec::new();
+            if let Some(tr) = tracked_root {
+                roots.push(tr);
+            }
+            for hr in heuristic_roots {
+                if !roots.contains(&hr) {
+                    roots.push(hr);
+                }
             }
 
-            let Some(root) = root_pid else {
+            let Some(&root) = roots.first() else {
+                if let Ok(mut guard) = self.detected_runtime_urls.lock() {
+                    guard.remove(&app.id);
+                }
                 continue;
             };
 
-            let tree_pids = collect_descendant_pids(root, &parent_to_children);
+            let mut tree_pids: Vec<u32> = Vec::new();
+            let mut seen_pids: HashSet<u32> = HashSet::new();
+            for r in &roots {
+                for p in collect_descendant_pids(*r, &parent_to_children) {
+                    if seen_pids.insert(p)
+                        && procs.get(&Pid::from_u32(p)).is_some_and(is_live_process)
+                    {
+                        tree_pids.push(p);
+                    }
+                }
+            }
+
+            if tree_pids.is_empty() {
+                continue;
+            }
+
             let mut total_memory = 0u64;
             let mut total_cpu = 0.0f32;
             for &p in &tree_pids {
                 if let Some(info) = procs.get(&Pid::from_u32(p)) {
-                    total_memory = total_memory.saturating_add(info.memory());
-                    total_cpu += info.cpu_usage();
+                    if !is_live_process(info) {
+                        continue;
+                    }
+                    #[cfg(target_os = "linux")]
+                    let mem = read_linux_process_pss_bytes(p).unwrap_or_else(|| info.memory());
+                    #[cfg(not(target_os = "linux"))]
+                    let mem = info.memory();
+                    total_memory = total_memory.saturating_add(mem);
+                    if include_cpu {
+                        total_cpu += info.cpu_usage();
+                    }
                 }
             }
 
@@ -278,12 +895,35 @@ impl ProcessManager {
                     listening_ports.push(cp);
                 }
             }
-            let primary_url = resolve_primary_url(
+
+            let runtime_url = self
+                .detected_runtime_urls
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&app.id).cloned())
+                .map(|(_, score, url)| (score, url));
+
+            let mut primary_url = resolve_primary_url_with_runtime(
                 &listening_ports,
                 app.custom_port,
                 app.custom_url.as_deref(),
                 app.kind.extra_args(),
+                runtime_url.as_ref().map(|(s, u)| (*s, u.as_str())),
             );
+
+            #[cfg(target_os = "linux")]
+            if !listening_ports.is_empty() {
+                if let Some(url) = primary_url.as_deref() {
+                    if is_local_url(url) && !is_url_token_param(url) {
+                        if let Some(token) = tree_pids
+                            .iter()
+                            .find_map(|&pid| extract_token_param_from_cmdline(pid))
+                        {
+                            primary_url = Some(append_token_query(url, &token));
+                        }
+                    }
+                }
+            }
 
             running_states.insert(
                 app.id.clone(),
@@ -317,46 +957,171 @@ impl ProcessManager {
         self.terminate_tree(app, state, true)
     }
 
+    fn collect_fresh_tree_for_stop(
+        &self,
+        app: &ManagedApp,
+        state: &RunningAppState,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let self_pid = std::process::id();
+        let procs = self.system.processes();
+        let mut parent_to_children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (pid, proc_info) in procs {
+            if !is_live_process(proc_info) {
+                continue;
+            }
+            if let Some(parent) = proc_info.parent() {
+                parent_to_children
+                    .entry(parent.as_u32())
+                    .or_default()
+                    .push(pid.as_u32());
+            }
+        }
+
+        let pid_files = read_pid_files_from_dir(&self.pid_dir);
+        let slug = app.slug();
+        let mut roots: Vec<u32> = Vec::new();
+        for cand in [
+            self.tracked_pids.get(&app.id).copied(),
+            pid_files.get(&slug).copied(),
+            Some(state.root_pid),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if cand != self_pid
+                && !roots.contains(&cand)
+                && procs.get(&Pid::from_u32(cand)).is_some_and(is_live_process)
+            {
+                roots.push(cand);
+            }
+        }
+        for hr in find_heuristic_root_pids(app, procs) {
+            if hr != self_pid && !roots.contains(&hr) {
+                roots.push(hr);
+            }
+        }
+
+        // Forward BFS order: signal parents/supervisors BEFORE children so supervisors do not respawn.
+        let mut tree_pids: Vec<u32> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        for &r in &roots {
+            for p in collect_descendant_pids(r, &parent_to_children) {
+                if p != self_pid
+                    && seen.insert(p)
+                    && procs.get(&Pid::from_u32(p)).is_some_and(is_live_process)
+                {
+                    tree_pids.push(p);
+                }
+            }
+        }
+
+        (roots, tree_pids)
+    }
+
+    fn clear_app_tracking(&mut self, app: &ManagedApp) {
+        self.tracked_pids.remove(&app.id);
+        self.tracked_pgids.remove(&app.id);
+        let _ = fs::remove_file(self.pid_dir.join(format!("{}.pid", app.slug())));
+        if let Ok(mut guard) = self.detected_runtime_urls.lock() {
+            guard.remove(&app.id);
+        }
+    }
+
     fn terminate_tree(
         &mut self,
         app: &ManagedApp,
         state: &RunningAppState,
         force: bool,
     ) -> Result<(), String> {
+        let self_pid = std::process::id();
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            process_refresh_kind(),
+            process_refresh_kind(false),
         );
-        let procs = self.system.processes();
-        let mut killed_any = false;
 
-        // Kill children first, root process last
-        for &pid_num in state.pids.iter().rev() {
+        let (_roots, tree_pids) = self.collect_fresh_tree_for_stop(app, state);
+        #[cfg(unix)]
+        let valid_pgid = {
+            let self_pgid = current_process_group_id();
+            self.tracked_pgids
+                .get(&app.id)
+                .copied()
+                .filter(|&pg| pg > 0 && pg != self_pid && pg != self_pgid)
+        };
+        #[cfg(not(unix))]
+        let valid_pgid: Option<u32> = None;
+
+        let mut signaled_any = false;
+        let signal = if force { Signal::Kill } else { Signal::Term };
+
+        #[cfg(target_os = "linux")]
+        {
+            let sig_num = if force { libc::SIGKILL } else { libc::SIGTERM };
+            if let Some(pg) = valid_pgid {
+                let rc = unsafe { libc::kill(-(pg as i32), sig_num) };
+                if rc == 0 {
+                    signaled_any = true;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = valid_pgid;
+
+        // Signal parents/supervisors before children (forward BFS order)
+        let procs = self.system.processes();
+        for &pid_num in &tree_pids {
+            if pid_num == self_pid {
+                continue;
+            }
             if let Some(proc_info) = procs.get(&Pid::from_u32(pid_num)) {
-                let ok = if force {
-                    proc_info
-                        .kill_with(Signal::Kill)
-                        .unwrap_or_else(|| proc_info.kill())
-                } else {
-                    proc_info
-                        .kill_with(Signal::Term)
-                        .unwrap_or_else(|| proc_info.kill())
-                };
+                if !is_live_process(proc_info) {
+                    continue;
+                }
+                let ok = proc_info
+                    .kill_with(signal)
+                    .unwrap_or_else(|| proc_info.kill());
                 if ok {
-                    killed_any = true;
+                    signaled_any = true;
                 }
             }
         }
 
-        self.tracked_pids.remove(&app.id);
-        let _ = fs::remove_file(self.pid_dir.join(format!("{}.pid", app.slug())));
+        // Poll briefly to verify whether the live process tree actually exited.
+        let poll_attempts = if force { 3 } else { 8 };
+        let mut still_alive = !tree_pids.is_empty();
+        for _ in 0..poll_attempts {
+            thread::sleep(Duration::from_millis(100));
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                process_refresh_kind(false),
+            );
+            let (_, remaining) = self.collect_fresh_tree_for_stop(app, state);
+            if remaining.is_empty() {
+                still_alive = false;
+                break;
+            }
+            still_alive = true;
+        }
 
-        if killed_any || !procs.contains_key(&Pid::from_u32(state.root_pid)) {
+        if force {
+            self.clear_app_tracking(app);
+            if signaled_any || !still_alive {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Unable to terminate process tree for '{}'",
+                    app.name
+                ))
+            }
+        } else if !still_alive {
+            self.clear_app_tracking(app);
             Ok(())
         } else {
+            // Keep app tracked so the UI honestly reflects it is still alive and offers Force Kill.
             Err(format!(
-                "Unable to terminate process tree for '{}'",
+                "'{}' is still running after SIGTERM; use Force Kill to terminate it.",
                 app.name
             ))
         }
@@ -529,8 +1294,26 @@ pub fn snapshots_meaningfully_differ(
     false
 }
 
-/// Opens a URL in the user's default web browser.
+/// Opens a URL in the user's default web browser with a clean library/AppImage environment on Linux.
 pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        apply_clean_env_to_command(&mut cmd, true, &[]);
+        if let Ok(mut child) = cmd.spawn() {
+            let pid = child.id();
+            let _ = thread::Builder::new()
+                .name(format!("sam-reap-open-{pid}"))
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            return Ok(());
+        }
+    }
     open::that_detached(url).map_err(|e| format!("Failed opening browser for {url}: {e}"))
 }
 
@@ -591,10 +1374,11 @@ pub fn extract_env_value<'a>(environ: &'a [String], key: &str) -> Option<&'a str
     })
 }
 
-/// Picks the topmost ancestor PID among `(pid, parent_pid, start_time)` candidates, breaking ties by `(start_time, pid)`.
-pub fn select_topmost_matched_pid(matched: &[(u32, Option<u32>, u64)]) -> Option<u32> {
+/// Returns all unmatched-parent root PIDs among `(pid, parent_pid, start_time)` candidates,
+/// sorted by `(start_time, pid)`.
+pub fn select_topmost_matched_pids(matched: &[(u32, Option<u32>, u64)]) -> Vec<u32> {
     if matched.is_empty() {
-        return None;
+        return Vec::new();
     }
     let matched_set: HashSet<u32> = matched.iter().map(|&(pid, _, _)| pid).collect();
     let mut roots: Vec<(u32, u64)> = matched
@@ -617,10 +1401,63 @@ pub fn select_topmost_matched_pid(matched: &[(u32, Option<u32>, u64)]) -> Option
     }
 
     roots.sort_by(|(pid_a, st_a), (pid_b, st_b)| st_a.cmp(st_b).then_with(|| pid_a.cmp(pid_b)));
-    roots.first().map(|(pid, _)| *pid)
+    roots.into_iter().map(|(pid, _)| pid).collect()
 }
 
-/// Evaluates whether a running OS process matches `app` via wrapper script, `APPIMAGE` env, JS runner cmdline, or binary name.
+/// Picks the topmost ancestor PID among `(pid, parent_pid, start_time)` candidates, breaking ties by `(start_time, pid)`.
+pub fn select_topmost_matched_pid(matched: &[(u32, Option<u32>, u64)]) -> Option<u32> {
+    select_topmost_matched_pids(matched).into_iter().next()
+}
+
+/// Returns `true` when `pkg` appears in `haystack` delimited by path or token boundaries.
+/// Prevents short names like `ui`, `web`, or `dev` from matching `my-ui`, `webui`, or `devtools`.
+pub fn contains_pkg_with_boundaries(haystack: &str, pkg: &str) -> bool {
+    if pkg.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(pkg) {
+        let start = offset + rel;
+        let end = start + pkg.len();
+        let before_ok = match haystack[..start].chars().next_back() {
+            None => true,
+            Some(c) => {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '\\' | '=' | ':' | '\'' | '"' | '(' | '[' | ',' | ';'
+                    )
+            }
+        };
+        let after_ok = match haystack[end..].chars().next() {
+            None => true,
+            Some(c) => {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '\\' | '@' | ':' | '\'' | '"' | ',' | ';' | ')' | ']'
+                    )
+            }
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + pkg.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn is_python_interpreter(name: &str) -> bool {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    base.starts_with("python") || base.starts_with("pypy")
+}
+
+/// Evaluates whether a running OS process matches `app` via wrapper script, `APPIMAGE` env, JS runner cmdline, PipApp script, or binary name.
 #[allow(clippy::too_many_arguments)]
 pub fn process_matches_app(
     app: &ManagedApp,
@@ -631,11 +1468,8 @@ pub fn process_matches_app(
     cmd_args: &[String],
     environ: &[String],
 ) -> bool {
-    if matches!(
-        app.kind,
-        AppKind::JsRunner { .. } | AppKind::CliCommand { .. }
-    ) && pid == self_pid
-    {
+    // Never match our own process (manager or GUI subprocess) for any AppKind variant.
+    if pid == self_pid {
         return false;
     }
 
@@ -700,7 +1534,7 @@ pub fn process_matches_app(
             let runner_name = runner.executable_name();
             let base_pkg = strip_explicit_version(package.trim());
             let cmd_norm = cmd_joined.replace('\\', "/");
-            let has_pkg = !base_pkg.is_empty() && cmd_norm.contains(base_pkg);
+            let has_pkg = contains_pkg_with_boundaries(&cmd_norm, base_pkg);
 
             let runtimes = [
                 "npx",
@@ -737,6 +1571,46 @@ pub fn process_matches_app(
             });
 
             (has_pkg && has_runtime) || has_npm_pkg_env || has_bin
+        }
+        AppKind::PipApp { executable, .. } => {
+            let full = executable.to_string_lossy();
+            let script_base = executable
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if script_base.is_empty() && full.is_empty() {
+                return false;
+            }
+            let exe_base = Path::new(exe_str)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(proc_name);
+
+            let direct_match = (!full.is_empty() && exe_str == full.as_ref())
+                || (!script_base.is_empty()
+                    && ((!exe_base.is_empty() && cmd_arg_matches_binary(exe_base, script_base))
+                        || cmd_arg_matches_binary(proc_name, script_base)
+                        || cmd_args.first().is_some_and(|first| {
+                            (!full.is_empty() && first == full.as_ref())
+                                || cmd_arg_matches_binary(first, script_base)
+                        })));
+            if direct_match {
+                return true;
+            }
+
+            // Python console scripts execute via `python3 /path/to/script [args...]`
+            let via_python = is_python_interpreter(exe_base)
+                || is_python_interpreter(proc_name)
+                || cmd_args
+                    .first()
+                    .is_some_and(|first| is_python_interpreter(first));
+            if via_python && cmd_args.len() > 1 {
+                return cmd_args[1..].iter().any(|arg| {
+                    (!full.is_empty() && arg == full.as_ref())
+                        || (!script_base.is_empty() && cmd_arg_matches_binary(arg, script_base))
+                });
+            }
+            false
         }
         AppKind::CliCommand {
             command,
@@ -816,14 +1690,14 @@ fn read_proc_env_entries_for_keys(pid: u32, keys: &[&str]) -> Vec<String> {
     out
 }
 
-fn find_heuristic_root_pid(
-    app: &ManagedApp,
-    procs: &HashMap<Pid, sysinfo::Process>,
-) -> Option<u32> {
+fn find_heuristic_root_pids(app: &ManagedApp, procs: &HashMap<Pid, sysinfo::Process>) -> Vec<u32> {
     let self_pid = std::process::id();
     let mut candidates: Vec<(u32, Option<u32>, u64)> = Vec::new();
 
     for (pid, proc_info) in procs {
+        if !is_live_process(proc_info) {
+            continue;
+        }
         let pid_u32 = pid.as_u32();
         let cmd_args: Vec<String> = proc_info
             .cmd()
@@ -869,7 +1743,7 @@ fn find_heuristic_root_pid(
                     Vec::new()
                 }
             }
-            AppKind::CliCommand { .. } => Vec::new(),
+            AppKind::PipApp { .. } | AppKind::CliCommand { .. } => Vec::new(),
         };
         #[cfg(not(target_os = "linux"))]
         let environ: Vec<String> = Vec::new();
@@ -885,7 +1759,7 @@ fn find_heuristic_root_pid(
         }
     }
 
-    select_topmost_matched_pid(&candidates)
+    select_topmost_matched_pids(&candidates)
 }
 
 /// Parses `"socket:[12345]"` symlink targets from `/proc/<pid>/fd/*`.
@@ -1221,6 +2095,34 @@ pub fn resolve_primary_url(
     detected_port.map(|port| format!("http://localhost:{port}"))
 }
 
+/// Resolves the primary browser URL, preferring a stdout/stderr-captured runtime URL when its port
+/// is actively listening and it carries a higher priority score (e.g., auth token or subpath).
+pub fn resolve_primary_url_with_runtime(
+    listening_ports: &[u16],
+    custom_port: Option<u16>,
+    custom_url: Option<&str>,
+    extra_args: &[String],
+    runtime_url: Option<(u8, &str)>,
+) -> Option<String> {
+    let base = resolve_primary_url(listening_ports, custom_port, custom_url, extra_args);
+    let Some((rt_score, rt_url)) = runtime_url else {
+        return base;
+    };
+    if listening_ports.is_empty() {
+        // Never return a local runtime URL if no listening port is open.
+        return base;
+    }
+    let rt_port = extract_port_from_url(rt_url);
+    if !rt_port.is_some_and(|p| listening_ports.contains(&p)) {
+        return base;
+    }
+    let has_custom_url = custom_url.is_some_and(|u| !u.trim().is_empty());
+    if rt_score >= 3 || (!has_custom_url && rt_score >= 2) {
+        return Some(rt_url.to_string());
+    }
+    base.or_else(|| Some(rt_url.to_string()))
+}
+
 /// Computes a non-live URL preview string and detected CLI argument port override for editor forms.
 pub fn preview_target_url(
     custom_port: Option<u16>,
@@ -1346,6 +2248,9 @@ mod tests {
             custom_port: None,
             custom_url: None,
             notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
         };
 
         assert!(process_matches_app(
@@ -1400,6 +2305,9 @@ mod tests {
             custom_port: None,
             custom_url: None,
             notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
         };
 
         // Self PID must never match JS apps
@@ -1491,6 +2399,9 @@ mod tests {
             custom_port: Some(8000),
             custom_url: None,
             notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
         };
 
         assert!(process_matches_app(
@@ -1530,6 +2441,9 @@ mod tests {
             custom_port: None,
             custom_url: None,
             notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
         };
 
         assert!(process_matches_app(
@@ -1671,5 +2585,288 @@ mod tests {
             preview_target_url(Some(13305), Some("/lemonade"), &[]),
             Some(("http://localhost:13305/lemonade".to_string(), None))
         );
+    }
+
+    #[test]
+    fn parses_smaps_rollup_pss_bytes_correctly() {
+        let sample = "\
+7f9a00000000-7f9a00100000 ---p 00000000 00:00 0                          [rollup]
+Rss:               45120 kB
+Pss:               12345 kB
+Pss_Anon:          10000 kB
+Shared_Clean:       5000 kB
+";
+        assert_eq!(parse_smaps_rollup_pss_bytes(sample), Some(12345 * 1024));
+        assert_eq!(parse_smaps_rollup_pss_bytes("Rss: 100 kB\n"), None);
+        assert_eq!(parse_smaps_rollup_pss_bytes(""), None);
+    }
+
+    #[test]
+    fn parses_custom_env_entries_sets_unsets_and_comments() {
+        let entries = vec![
+            "".to_string(),
+            "   # a comment".to_string(),
+            "FOO=bar=baz".to_string(),
+            "  PORT = 8080".to_string(),
+            "-LD_PRELOAD".to_string(),
+            "unset GTK_PATH".to_string(),
+            "1INVALID=nope".to_string(),
+            "unset bad-name".to_string(),
+            "-also-bad".to_string(),
+            "EMPTY_VAL=".to_string(),
+        ];
+        let (sets, unsets) = parse_custom_env_entries(&entries);
+        assert_eq!(
+            sets,
+            vec![
+                ("FOO".to_string(), "bar=baz".to_string()),
+                ("PORT".to_string(), " 8080".to_string()),
+                ("EMPTY_VAL".to_string(), "".to_string()),
+            ]
+        );
+        assert_eq!(
+            unsets,
+            vec!["LD_PRELOAD".to_string(), "GTK_PATH".to_string()]
+        );
+    }
+
+    #[test]
+    fn strips_ansi_codes_and_extracts_prioritized_local_urls() {
+        let colored = "\x1b[32m➜\x1b[0m  Local:   \x1b[36mhttp://127.0.0.1:5173/\x1b[0m \x1b]8;;http://example.com\x07link\x1b\\";
+        assert_eq!(
+            strip_ansi_codes(colored),
+            "➜  Local:   http://127.0.0.1:5173/ link"
+        );
+        assert_eq!(
+            extract_local_url_from_line(colored),
+            Some((1, "http://localhost:5173/".to_string()))
+        );
+
+        let token_line =
+            "Open http://0.0.0.0:8888/ or http://127.0.0.1:8888/lab?token=secret123 in browser";
+        assert_eq!(
+            extract_local_url_from_line(token_line),
+            Some((3, "http://localhost:8888/lab?token=secret123".to_string()))
+        );
+
+        let subpath_line = "Listening on http://0.0.0.0:13305/lemonade";
+        assert_eq!(
+            extract_local_url_from_line(subpath_line),
+            Some((2, "http://localhost:13305/lemonade".to_string()))
+        );
+
+        let ipv6_line = "Server running at http://[::1]:8000/app?auth=xyz";
+        assert_eq!(
+            extract_local_url_from_line(ipv6_line),
+            Some((3, "http://[::1]:8000/app?auth=xyz".to_string()))
+        );
+
+        // Non-local URLs are ignored
+        assert_eq!(
+            extract_local_url_from_line("Docs at https://example.com:8080/docs"),
+            None
+        );
+
+        // Runtime URL integration: prefer tokenized runtime URL only when port is listening
+        assert_eq!(
+            resolve_primary_url_with_runtime(
+                &[8888],
+                None,
+                None,
+                &[],
+                Some((3, "http://localhost:8888/lab?token=abc")),
+            ),
+            Some("http://localhost:8888/lab?token=abc".to_string())
+        );
+        assert_eq!(
+            resolve_primary_url_with_runtime(
+                &[],
+                None,
+                None,
+                &[],
+                Some((3, "http://localhost:8888/lab?token=abc")),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_token_from_cmdline_args() {
+        assert_eq!(
+            extract_token_from_args(&["server".into(), "--token=abc123".into()]),
+            Some("abc123".to_string())
+        );
+        assert_eq!(
+            extract_token_from_args(&["server".into(), "--token".into(), "xyz".into()]),
+            Some("xyz".to_string())
+        );
+        assert_eq!(
+            extract_token_from_args(&["server".into(), "--token".into(), "--port".into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn matches_pip_app_direct_and_python_shebang_and_guards_self_pid() {
+        let app = ManagedApp {
+            id: "pip:pipx:open-webui".to_string(),
+            name: "Open WebUI".to_string(),
+            description: String::new(),
+            kind: AppKind::PipApp {
+                package: "open-webui".to_string(),
+                executable: PathBuf::from("/home/u/.local/bin/open-webui"),
+                installer: crate::models::PipInstallerKind::Pipx,
+                extra_args: vec!["serve".to_string()],
+                working_dir: None,
+                run_in_terminal: false,
+            },
+            launcher: None,
+            icon_path: None,
+            update: crate::models::UpdateConfig::default(),
+            discovered_source: crate::models::DiscoverySource::PipPackage,
+            favorite: false,
+            custom_port: Some(8080),
+            custom_url: None,
+            notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
+        };
+
+        // Direct executable match
+        assert!(process_matches_app(
+            &app,
+            5001,
+            9999,
+            "open-webui",
+            "/home/u/.local/bin/open-webui",
+            &[
+                "/home/u/.local/bin/open-webui".to_string(),
+                "serve".to_string()
+            ],
+            &[],
+        ));
+
+        // Python shebang invocation
+        assert!(process_matches_app(
+            &app,
+            5002,
+            9999,
+            "python3",
+            "/usr/bin/python3.12",
+            &[
+                "/home/u/.local/pipx/venvs/open-webui/bin/python".to_string(),
+                "/home/u/.local/bin/open-webui".to_string(),
+                "serve".to_string(),
+            ],
+            &[],
+        ));
+
+        // Unrelated python script does not match
+        assert!(!process_matches_app(
+            &app,
+            5003,
+            9999,
+            "python3",
+            "/usr/bin/python3.12",
+            &[
+                "python3".to_string(),
+                "/tmp/my-open-webui-helper.py".to_string()
+            ],
+            &[],
+        ));
+
+        // Self PID guard
+        assert!(!process_matches_app(
+            &app,
+            9999,
+            9999,
+            "open-webui",
+            "/home/u/.local/bin/open-webui",
+            &["/home/u/.local/bin/open-webui".to_string()],
+            &[],
+        ));
+    }
+
+    #[test]
+    fn js_runner_matching_requires_token_or_path_boundaries() {
+        assert!(contains_pkg_with_boundaries("npx ui", "ui"));
+        assert!(contains_pkg_with_boundaries(
+            "/home/u/.npm/_npx/1/node_modules/ui/bin.js",
+            "ui"
+        ));
+        assert!(contains_pkg_with_boundaries("npm exec ui@latest", "ui"));
+        assert!(!contains_pkg_with_boundaries(
+            "node /tmp/my-ui/server.js",
+            "ui"
+        ));
+        assert!(!contains_pkg_with_boundaries(
+            "node /tmp/webui/server.js",
+            "ui"
+        ));
+        assert!(!contains_pkg_with_boundaries(
+            "node /tmp/ui-kit/server.js",
+            "ui"
+        ));
+        assert!(!contains_pkg_with_boundaries(
+            "node /tmp/devtools/index.js",
+            "dev"
+        ));
+
+        let short_app = ManagedApp {
+            id: "js:npx:web".to_string(),
+            name: "Web".to_string(),
+            description: String::new(),
+            kind: AppKind::JsRunner {
+                runner: JsRunnerKind::Npx,
+                package: "web".to_string(),
+                version_spec: crate::models::VersionSpec::Default,
+                extra_args: Vec::new(),
+                binary_name: None,
+                working_dir: None,
+            },
+            launcher: None,
+            icon_path: None,
+            update: crate::models::UpdateConfig::default(),
+            discovered_source: crate::models::DiscoverySource::Manual,
+            favorite: false,
+            custom_port: None,
+            custom_url: None,
+            notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
+        };
+
+        // Unrelated `my-webapp` must NOT match `web`
+        assert!(!process_matches_app(
+            &short_app,
+            6001,
+            9999,
+            "node",
+            "/usr/bin/node",
+            &["node".to_string(), "/home/u/my-webapp/index.js".to_string()],
+            &[],
+        ));
+        // Real `npx web` matches
+        assert!(process_matches_app(
+            &short_app,
+            6002,
+            9999,
+            "npx",
+            "/usr/bin/npx",
+            &["npx".to_string(), "web".to_string()],
+            &[],
+        ));
+    }
+
+    #[test]
+    fn selects_all_unmatched_roots_for_reparented_appimage_payload() {
+        let roots = select_topmost_matched_pids(&[
+            (100, Some(1), 100),   // squashfuse supervisor
+            (200, Some(1), 105),   // payload reparented to PID 1
+            (201, Some(200), 106), // child of payload
+        ]);
+        assert_eq!(roots, vec![100, 200]);
     }
 }

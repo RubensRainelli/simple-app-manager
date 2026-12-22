@@ -1,6 +1,6 @@
 # Architecture / Architettura (`simple-app-manager`)
 
-Simple App Manager is implemented as a **100% Rust** library and binary crate (`src/lib.rs` + `src/main.rs`) built around `eframe`/`egui` using the OpenGL `glow` backend. Zero WebViews, zero Node runtime embedded inside the manager itself, and zero `unsafe` blocks in application code.
+Simple App Manager is implemented as a **100% Rust** library and binary crate (`src/lib.rs` + `src/main.rs`) built around `eframe`/`egui` using the OpenGL `glow` backend. Zero WebViews and zero Node/Python runtime embedded inside the manager itself.
 
 ---
 
@@ -8,17 +8,22 @@ Simple App Manager is implemented as a **100% Rust** library and binary crate (`
 
 ```mermaid
 flowchart TD
-    Main["src/main.rs"] --> App["src/ui/mod.rs (SimpleAppManagerApp)"]
+    Main["src/main.rs"] --> Daemon["src/daemon.rs (Linux Headless Tray Daemon)"]
+    Main --> App["src/ui/mod.rs (SimpleAppManagerApp)"]
+    Daemon -->|Unix Socket JSON IPC| App
+    Daemon --> Tray["src/tray.rs"]
+    Daemon --> ProcMgr["src/process_manager.rs"]
+    Daemon --> Scanner["src/scanner.rs"]
+    Daemon --> Seq["src/sequence.rs"]
     Main --> Storage["src/storage.rs"]
-    Main --> Tray["src/tray.rs"]
     App --> License["src/license.rs (PEFL Clause 3)"]
     App --> I18n["src/i18n.rs (EN / IT)"]
-    App --> Scanner["src/scanner.rs"]
+    App --> Scanner
     App --> Launcher["src/launcher.rs"]
-    App --> ProcMgr["src/process_manager.rs"]
-    App --> Seq["src/sequence.rs"]
+    App --> ProcMgr
+    App --> Seq
     App --> Updater["src/updater.rs"]
-    App --> SubUI["src/ui/{icons,modals,settings,terminal_tab}.rs"]
+    App --> SubUI["src/ui/{icons,modals,quick_list,settings,terminal_tab}.rs"]
     Scanner --> Models["src/models.rs"]
     Launcher --> Models
     ProcMgr --> Models
@@ -33,27 +38,28 @@ flowchart TD
 
 | Module | Responsibility | Key Crates |
 | --- | --- | --- |
-| `src/models.rs` | Core structs (`ManagedApp`, `AppKind` incl. `CliCommand`, `AppSequence`, `SequenceStep`, `AppConfig`, `RunningAppState`, `LauncherInfo`) & `slugify()` | `serde` |
+| `src/models.rs` | Core structs (`ManagedApp`, `AppKind` incl. `PipApp` & `CliCommand`, `PipInstallerKind`, `AppSequence`, `AppConfig` incl. `ui_scale_percent`, `clean_library_env`, `linux_png_icon_fallback`) & `slugify()` | `serde` |
 | `src/license.rs` | Embeds verbatim `LICENSE` / `LICENSE.it` and enforces PEFL v1.0 Clause 3 (7-day max local cache) | `std::time` |
 | `src/i18n.rs` | System locale detection + exhaustive compile-time `TextKey` dictionary for EN & IT | `sys-locale` |
 | `src/storage.rs` | Atomic persistence of `config.toml`, `apps.json`, `sequences.json`, and runtime `.pid` files | `directories`, `toml`, `serde_json` |
-| `src/scanner.rs` | Discovers JS runners, CLI tools (`verify_cli_command`), AppImage folders, `/proc` running AppImages, and lazy system desktop apps | `walkdir`, `which`, `serde_json` |
-| `src/launcher.rs` | Generates Linux wrappers + `.desktop` + icons, Windows `.cmd`/`.vbs` + `.lnk` shortcuts, and macOS `.app` bundles | `mslnk` (Windows), `std::process` |
-| `src/process_manager.rs` | Spawns GUI/CLI/terminal apps, tracks process trees lazily without `environ` caching, detects TCP ports, executes Stop/Kill | `sysinfo`, `open`, `listeners` |
+| `src/daemon.rs` | **Linux headless tray daemon** (`run_linux_tray_daemon`) + newline-delimited JSON Unix socket IPC (`DaemonClient`, `try_activate_existing_daemon`), spawning the GUI subprocess on demand (`--standalone` bypasses daemon) | `std::os::unix::net`, `serde_json` |
+| `src/scanner.rs` | Discovers JS runners, zero-subprocess `pip`/`pipx`/`uv` apps (`scan_pip_apps`), CLI tools, AppImage folders + canonical naming (`canonical_appimage_filename`), `/proc` running apps, and lazy desktop apps | `walkdir`, `which`, `serde_json` |
+| `src/launcher.rs` | Generates Linux wrappers (with env sanitization) + `.desktop` + `.webp`/`.png` icons, Windows `.cmd`/`.vbs` + `.lnk` + `.ico`, macOS `.app` + `.icns`, web icon downloads, and canonical AppImage renaming | `image`, `ureq`, `mslnk` (Windows) |
+| `src/process_manager.rs` | Spawns apps in Unix process groups with child reaper, env sanitization, bounded 64 KiB/60 s stdout/stderr URL+token drain, Linux PSS/RSS memory accounting, `malloc_trim(0)`, port detection, and Stop/Kill | `sysinfo` (no Rayon), `libc` (Linux), `open`, `listeners` |
 | `src/sequence.rs` | Runs multi-step sequential app workflows with TCP port readiness checks, delays, and dedicated OS sequence launchers | `std::net::TcpStream` |
-| `src/updater.rs` | Optional managed AppImage updates, startup-only AppImage self-update & restart, and manual JS cache refresh | `ureq` |
+| `src/updater.rs` | Optional managed AppImage updates, startup-only AppImage self-update & restart, and manual JS / Python (`refresh_pip_app`) updates | `ureq` |
 | `src/tray.rs` | Localized System Tray menu (`ksni` StatusNotifierItem on Linux, `tray-icon` on Windows/macOS) + fallback | `ksni`, `tray-icon` |
-| `src/ui/*` | Native `eframe`/`egui` GUI (`0` depth/stencil/MSAA, 96px icon downscaling, tray texture eviction), CLI & Sequences tab | `eframe`, `egui`, `rfd`, `image` |
+| `src/ui/*` | Native `eframe`/`egui` GUI (`UiStartOptions`, UI scaling `80%–160%`, top-bar Tray/Min/Quit, `64×64` icon cache thumbnails, inline field hints, Launcher/CLI Editors, `Quick List`, `Terminal & Sequences` tab) | `eframe`, `egui`, `egui_extras`, `rfd`, `image` |
 
 ---
 
-## Concurrency & Threading Model
+## Concurrency, Daemon Architecture & RAM Optimizations (v0.3.0)
 
-- **UI Thread (`eframe` event loop):** Renders `egui` frames only on interaction or state changes (no continuous repaints while idle), processes `TrayEvent`s and `BgMessage`s via non-blocking `mpsc::Receiver::try_recv()`.
-- **Background Scanner Thread:** Runs `scanner::scan_all` at startup and whenever **Rescan** or folder settings change; re-verifies registered CLI commands without `sysinfo` allocations.
-- **Adaptive Low-CPU Process Polling Thread:** Reads in-memory app list, uses lightweight `sysinfo::ProcessRefreshKind` (without `environ`), suppresses redundant repaints via `snapshots_meaningfully_differ()`, releases `sysinfo` state when hidden & idle, and scales intervals adaptively (`1.5s` burst after launch → `4s` visible active → `8s` visible idle → `10s–20s` hidden in tray).
+- **Linux Headless Tray Daemon + On-Demand GUI Subprocess (`src/daemon.rs`):** On Linux (unless `--standalone` is passed or no tray host is available), the resident process hosts only `ksni`, a single `Condvar`-driven process poller, and a Unix domain socket (`$XDG_RUNTIME_DIR/simple-app-manager/daemon.sock`). Opening the window or **Quick App List** spawns a short-lived GUI child (`--ui-mode=full|quick --daemon-sock=...`); closing to tray exits the GUI child cleanly, reclaiming 100% of `egui`/`glow`/OpenGL driver memory.
+- **Background Scanner & Single `Condvar` Poller:** `scanner::scan_all` runs at startup and on **Rescan**. The unified `Condvar` poller wakes immediately on launch/stop/UI actions, suppresses redundant redraws via `snapshots_meaningfully_differ()`, releases cached `sysinfo` allocations when idle & hidden, and invokes `trim_process_heap()` (`libc::malloc_trim(0)` on Linux GNU) to return freed heap arenas to the OS.
+- **Dependency & Profile Slimming (`Cargo.toml`):** `sysinfo` runs with `default-features = false, features = ["system"]` (no Rayon thread pool / `multithread` overhead), `env_logger` uses minimal features (`default-features = false`), UI icon textures cap at `64×64` thumbnails, and `[profile.release]` compiles with `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `strip = true`, and `panic = "abort"`.
 - **Startup-Only Self-Update Check:** Fires a single background check at startup when enabled (`check_self_updates_on_startup`); zero background timer polling.
-- **Lazy Desktop App Picker & Sequence Runner:** System desktop entries scan on-demand only when selected in the Picker; sequences execute step-by-step on a worker thread streaming progress to the UI.
+- **Child Reaper Thread:** Spawned non-terminal `Child` handles are tracked and reaped asynchronously to eliminate zombie processes while draining initial stdout/stderr strictly in memory for local URL+token detection.
 
 ---
 

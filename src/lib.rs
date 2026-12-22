@@ -15,6 +15,7 @@
 
 //! Core library modules for Simple App Manager.
 
+pub mod daemon;
 pub mod i18n;
 pub mod launcher;
 pub mod license;

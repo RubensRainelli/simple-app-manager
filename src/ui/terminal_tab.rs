@@ -19,11 +19,14 @@ use std::path::PathBuf;
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke};
 
 use crate::i18n::{format_memory_mb, running_on_port, t, TextKey};
+use crate::launcher::is_http_url;
 use crate::models::{
     slugify, AppKind, AppSequence, CliCheckStatus, DiscoverySource, Language, ManagedApp,
     RunningAppState, SequenceStep, SequenceStepTarget, SystemDesktopApp, UpdateConfig,
 };
 use crate::ui::draw_pill;
+use crate::ui::icons::AppIconCache;
+use crate::ui::modals::{draw_icon_picker_row, field_hint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TerminalSubTab {
@@ -52,6 +55,8 @@ pub struct CliEditorState {
     pub custom_url: String,
     pub description: String,
     pub run_in_terminal: bool,
+    pub clean_library_env: bool,
+    pub custom_env_vars_str: String,
     pub probing: bool,
     pub probe_status: Option<String>,
     pub check_result: Option<CliCheckStatus>,
@@ -81,6 +86,8 @@ impl CliEditorState {
                 custom_url: app.custom_url.clone().unwrap_or_default(),
                 description: app.description.clone(),
                 run_in_terminal: *run_in_terminal,
+                clean_library_env: app.effective_clean_library_env(),
+                custom_env_vars_str: app.custom_env_vars.join("\n"),
                 probing: false,
                 probe_status: None,
                 check_result: status.cloned(),
@@ -140,6 +147,7 @@ pub struct SequenceEditorState {
     pub name: String,
     pub description: String,
     pub custom_icon: String,
+    pub icon_fetching: bool,
     pub steps: Vec<EditableSequenceStep>,
     pub picker_source: PickerSource,
     pub picker_search: String,
@@ -158,6 +166,7 @@ impl Default for SequenceEditorState {
             name: String::new(),
             description: String::new(),
             custom_icon: String::new(),
+            icon_fetching: false,
             steps: Vec::new(),
             picker_source: PickerSource::CliPrograms,
             picker_search: String::new(),
@@ -182,6 +191,7 @@ impl SequenceEditorState {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            icon_fetching: false,
             steps: seq
                 .steps
                 .iter()
@@ -215,7 +225,11 @@ pub enum TerminalTabAction {
     EditAppLauncher(Box<ManagedApp>),
     RemoveCliApp(String),
     RequestDesktopAppsScan,
-    SaveSequence(Box<AppSequence>),
+    FetchSequenceIcon(String),
+    SaveSequence {
+        seq: Box<AppSequence>,
+        custom_icon_url: Option<String>,
+    },
     RemoveSequence(String),
     RunSequence(String),
     StopSequence(String),
@@ -226,6 +240,7 @@ pub enum TerminalTabAction {
 #[allow(clippy::too_many_arguments)]
 pub fn show_terminal_and_sequences_tab(
     ui: &mut egui::Ui,
+    ctx: &egui::Context,
     lang: Language,
     apps: &[ManagedApp],
     cli_statuses: &HashMap<String, CliCheckStatus>,
@@ -234,6 +249,7 @@ pub fn show_terminal_and_sequences_tab(
     running_sequences: &HashMap<String, String>,
     system_desktop_apps: Option<&[SystemDesktopApp]>,
     desktop_apps_scanning: bool,
+    icon_cache: &mut AppIconCache,
     state: &mut TerminalTabState,
 ) -> TerminalTabAction {
     let mut action = TerminalTabAction::None;
@@ -271,6 +287,7 @@ pub fn show_terminal_and_sequences_tab(
         TerminalSubTab::Sequences => {
             show_sequences_subtab(
                 ui,
+                ctx,
                 lang,
                 apps,
                 running_states,
@@ -278,6 +295,7 @@ pub fn show_terminal_and_sequences_tab(
                 running_sequences,
                 system_desktop_apps,
                 desktop_apps_scanning,
+                icon_cache,
                 state,
                 &mut action,
             );
@@ -465,6 +483,24 @@ fn show_cli_programs_subtab(
                     ui.end_row();
                 });
 
+            ui.add_space(4.0);
+            ui.collapsing(t(lang, TextKey::SectionEnvironment), |ui| {
+                ui.checkbox(
+                    &mut ed.clean_library_env,
+                    t(lang, TextKey::FieldCleanLibraryEnv),
+                );
+                field_hint(ui, t(lang, TextKey::HintCleanLibraryEnv));
+                ui.add_space(4.0);
+                ui.label(t(lang, TextKey::FieldCustomEnvVars));
+                ui.add(
+                    egui::TextEdit::multiline(&mut ed.custom_env_vars_str)
+                        .desired_rows(3)
+                        .desired_width(420.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                field_hint(ui, t(lang, TextKey::HintCustomEnvVars));
+            });
+
             if let Some(err) = &ed.error {
                 ui.add_space(4.0);
                 ui.label(
@@ -518,6 +554,12 @@ fn show_cli_programs_subtab(
 
                         let custom_url =
                             Some(ed.custom_url.trim().to_string()).filter(|s| !s.is_empty());
+                        let custom_env_vars: Vec<String> = ed
+                            .custom_env_vars_str
+                            .lines()
+                            .map(|l| l.trim().to_string())
+                            .filter(|l| !l.is_empty())
+                            .collect();
                         let app = ManagedApp {
                             id,
                             name: display_name,
@@ -536,6 +578,10 @@ fn show_cli_programs_subtab(
                             custom_port,
                             custom_url,
                             notes: existing_app.map(|a| a.notes.clone()).unwrap_or_default(),
+                            clean_library_env: Some(ed.clean_library_env),
+                            custom_env_vars,
+                            linux_png_icon_fallback: existing_app
+                                .is_some_and(|a| a.linux_png_icon_fallback),
                         };
                         *ed = CliEditorState::default();
                         *action = TerminalTabAction::SaveCliApp(Box::new(app));
@@ -755,6 +801,7 @@ fn show_cli_programs_subtab(
 #[allow(clippy::too_many_arguments)]
 fn show_sequences_subtab(
     ui: &mut egui::Ui,
+    ctx: &egui::Context,
     lang: Language,
     apps: &[ManagedApp],
     running_states: &HashMap<String, RunningAppState>,
@@ -762,6 +809,7 @@ fn show_sequences_subtab(
     running_sequences: &HashMap<String, String>,
     system_desktop_apps: Option<&[SystemDesktopApp]>,
     desktop_apps_scanning: bool,
+    icon_cache: &mut AppIconCache,
     state: &mut TerminalTabState,
     action: &mut TerminalTabAction,
 ) {
@@ -810,32 +858,20 @@ fn show_sequences_subtab(
                                         .desired_width(300.0),
                                 );
                                 ui.end_row();
-
-                                ui.label(t(lang, TextKey::FieldCustomIcon));
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut editor.custom_icon)
-                                            .desired_width(250.0),
-                                    );
-                                    if ui.button(t(lang, TextKey::BtnBrowse)).clicked() {
-                                        if let Some(p) = rfd::FileDialog::new()
-                                            .add_filter(
-                                                "Icon / Image",
-                                                &["png", "svg", "ico", "jpg", "jpeg", "webp"],
-                                            )
-                                            .pick_file()
-                                        {
-                                            editor.custom_icon = p.to_string_lossy().into_owned();
-                                        }
-                                    }
-                                    if !editor.custom_icon.is_empty()
-                                        && ui.small_button(t(lang, TextKey::BtnClear)).clicked()
-                                    {
-                                        editor.custom_icon.clear();
-                                    }
-                                });
-                                ui.end_row();
                             });
+
+                        ui.add_space(4.0);
+                        if let Some(url) = draw_icon_picker_row(
+                            ui,
+                            ctx,
+                            lang,
+                            &mut editor.custom_icon,
+                            icon_cache,
+                            280.0,
+                            editor.icon_fetching,
+                        ) {
+                            *action = TerminalTabAction::FetchSequenceIcon(url);
+                        }
 
                         ui.add_space(8.0);
                         ui.label(RichText::new(t(lang, TextKey::SeqStepsHeading)).strong());
@@ -1007,9 +1043,35 @@ fn show_sequences_subtab(
                                     .iter()
                                     .filter(|a| a.kind.is_cli_command() == want_cli)
                                     .filter(|a| {
-                                        q.is_empty()
-                                            || a.name.to_ascii_lowercase().contains(&q)
+                                        if q.is_empty() {
+                                            return true;
+                                        }
+                                        let kind_detail = match &a.kind {
+                                            AppKind::JsRunner {
+                                                runner, package, ..
+                                            } => format!("{} {package}", runner.executable_name())
+                                                .to_ascii_lowercase(),
+                                            AppKind::PipApp {
+                                                installer,
+                                                package,
+                                                executable,
+                                                ..
+                                            } => format!(
+                                                "{} {package} {}",
+                                                installer.badge(),
+                                                executable.display()
+                                            )
+                                            .to_ascii_lowercase(),
+                                            AppKind::AppImage { path, .. } => {
+                                                path.to_string_lossy().to_ascii_lowercase()
+                                            }
+                                            AppKind::CliCommand { command, .. } => {
+                                                command.to_ascii_lowercase()
+                                            }
+                                        };
+                                        a.name.to_ascii_lowercase().contains(&q)
                                             || a.description.to_ascii_lowercase().contains(&q)
+                                            || kind_detail.contains(&q)
                                     })
                                     .collect();
 
@@ -1199,8 +1261,17 @@ fn show_sequences_subtab(
                                         .clone()
                                         .unwrap_or_else(|| format!("seq:{}", slugify(&name)));
                                     let existing_seq = sequences.iter().find(|s| s.id == id);
-                                    let icon_path = Some(PathBuf::from(editor.custom_icon.trim()))
-                                        .filter(|p| p.is_file());
+                                    let icon_trim = editor.custom_icon.trim();
+                                    let custom_icon_url = if is_http_url(icon_trim) {
+                                        Some(icon_trim.to_string())
+                                    } else {
+                                        None
+                                    };
+                                    let icon_path = if custom_icon_url.is_none() {
+                                        Some(PathBuf::from(icon_trim)).filter(|p| p.is_file())
+                                    } else {
+                                        None
+                                    };
                                     let seq = AppSequence {
                                         id,
                                         name,
@@ -1213,7 +1284,10 @@ fn show_sequences_subtab(
                                         launcher: existing_seq.and_then(|s| s.launcher.clone()),
                                         icon_path,
                                     };
-                                    *action = TerminalTabAction::SaveSequence(Box::new(seq));
+                                    *action = TerminalTabAction::SaveSequence {
+                                        seq: Box::new(seq),
+                                        custom_icon_url,
+                                    };
                                     close_editor = true;
                                 }
                             }

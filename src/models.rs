@@ -119,11 +119,55 @@ pub fn strip_explicit_version(pkg: &str) -> &str {
     }
 }
 
+/// Supported Python package installer/isolation origins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PipInstallerKind {
+    #[default]
+    Pip,
+    Pipx,
+    UvTool,
+    Venv,
+}
+
+impl PipInstallerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PipInstallerKind::Pip => "pip",
+            PipInstallerKind::Pipx => "pipx",
+            PipInstallerKind::UvTool => "uv",
+            PipInstallerKind::Venv => "venv",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            PipInstallerKind::Pip => "pip (Python)",
+            PipInstallerKind::Pipx => "pipx",
+            PipInstallerKind::UvTool => "uv tool",
+            PipInstallerKind::Venv => "venv",
+        }
+    }
+
+    pub fn all() -> &'static [PipInstallerKind] {
+        &[
+            PipInstallerKind::Pip,
+            PipInstallerKind::Pipx,
+            PipInstallerKind::UvTool,
+            PipInstallerKind::Venv,
+        ]
+    }
+}
+
 /// Origin of a discovered or user-created application entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum DiscoverySource {
     NpxCache,
     GlobalPackage,
+    PipPackage,
     AppImageFolder,
     SystemLauncher,
     #[default]
@@ -145,6 +189,18 @@ pub enum AppKind {
         #[serde(default)]
         working_dir: Option<PathBuf>,
     },
+    PipApp {
+        package: String,
+        executable: PathBuf,
+        #[serde(default)]
+        installer: PipInstallerKind,
+        #[serde(default)]
+        extra_args: Vec<String>,
+        #[serde(default)]
+        working_dir: Option<PathBuf>,
+        #[serde(default)]
+        run_in_terminal: bool,
+    },
     AppImage {
         path: PathBuf,
         #[serde(default)]
@@ -164,6 +220,14 @@ pub enum AppKind {
 }
 
 impl AppKind {
+    pub fn is_js_runner(&self) -> bool {
+        matches!(self, AppKind::JsRunner { .. })
+    }
+
+    pub fn is_pip_app(&self) -> bool {
+        matches!(self, AppKind::PipApp { .. })
+    }
+
     pub fn is_appimage(&self) -> bool {
         matches!(self, AppKind::AppImage { .. })
     }
@@ -175,6 +239,7 @@ impl AppKind {
     pub fn runner_badge(&self) -> &'static str {
         match self {
             AppKind::JsRunner { runner, .. } => runner.executable_name(),
+            AppKind::PipApp { installer, .. } => installer.badge(),
             AppKind::AppImage { .. } => "AppImage",
             AppKind::CliCommand { .. } => "CLI",
         }
@@ -183,6 +248,7 @@ impl AppKind {
     pub fn extra_args(&self) -> &[String] {
         match self {
             AppKind::JsRunner { extra_args, .. }
+            | AppKind::PipApp { extra_args, .. }
             | AppKind::AppImage { extra_args, .. }
             | AppKind::CliCommand { extra_args, .. } => extra_args,
         }
@@ -191,6 +257,7 @@ impl AppKind {
     pub fn working_dir(&self) -> Option<&PathBuf> {
         match self {
             AppKind::JsRunner { working_dir, .. }
+            | AppKind::PipApp { working_dir, .. }
             | AppKind::AppImage { working_dir, .. }
             | AppKind::CliCommand { working_dir, .. } => working_dir.as_ref(),
         }
@@ -256,6 +323,12 @@ pub struct ManagedApp {
     pub custom_url: Option<String>,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub clean_library_env: Option<bool>,
+    #[serde(default)]
+    pub custom_env_vars: Vec<String>,
+    #[serde(default)]
+    pub linux_png_icon_fallback: bool,
 }
 
 impl ManagedApp {
@@ -272,6 +345,11 @@ impl ManagedApp {
         self.launcher.as_ref().is_some_and(|l| l.exists)
     }
 
+    pub fn effective_clean_library_env(&self) -> bool {
+        self.clean_library_env
+            .unwrap_or(matches!(self.kind, AppKind::AppImage { .. }))
+    }
+
     pub fn can_update(&self) -> bool {
         match &self.kind {
             AppKind::AppImage { .. } => self
@@ -279,7 +357,7 @@ impl ManagedApp {
                 .update_url
                 .as_ref()
                 .is_some_and(|u| !u.trim().is_empty()),
-            AppKind::JsRunner { .. } => true,
+            AppKind::JsRunner { .. } | AppKind::PipApp { .. } => true,
             AppKind::CliCommand { .. } => false,
         }
     }
@@ -425,6 +503,10 @@ pub struct RunnerStatus {
     pub source_hint: String,
 }
 
+fn default_ui_scale_percent() -> u16 {
+    100
+}
+
 /// Global user configuration saved in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -438,6 +520,16 @@ pub struct AppConfig {
     pub theme_dark: bool,
     pub check_self_updates_on_startup: bool,
     pub pefl_accepted_at: Option<u64>,
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u16,
+    #[serde(default)]
+    pub extra_pip_dirs: Vec<PathBuf>,
+}
+
+impl AppConfig {
+    pub fn clamped_ui_scale_percent(&self) -> u16 {
+        self.ui_scale_percent.clamp(80, 160)
+    }
 }
 
 impl Default for AppConfig {
@@ -452,6 +544,8 @@ impl Default for AppConfig {
             theme_dark: true,
             check_self_updates_on_startup: true,
             pefl_accepted_at: None,
+            ui_scale_percent: default_ui_scale_percent(),
+            extra_pip_dirs: Vec::new(),
         }
     }
 }
@@ -527,5 +621,69 @@ mod tests {
             VersionSpec::Pinned("0.9.1".to_string()).format_package_arg("@scope/tool"),
             "@scope/tool@0.9.1"
         );
+    }
+
+    #[test]
+    fn pip_installer_and_v03_helpers_work() {
+        assert_eq!(PipInstallerKind::default(), PipInstallerKind::Pip);
+        assert_eq!(PipInstallerKind::Pip.badge(), "pip");
+        assert_eq!(PipInstallerKind::Pipx.badge(), "pipx");
+        assert_eq!(PipInstallerKind::UvTool.badge(), "uv");
+        assert_eq!(PipInstallerKind::Venv.badge(), "venv");
+        assert_eq!(PipInstallerKind::all().len(), 4);
+
+        let pip_kind = AppKind::PipApp {
+            package: "yt-dlp".to_string(),
+            executable: PathBuf::from("/usr/local/bin/yt-dlp"),
+            installer: PipInstallerKind::UvTool,
+            extra_args: vec!["--version".to_string()],
+            working_dir: Some(PathBuf::from("/tmp")),
+            run_in_terminal: true,
+        };
+        assert!(pip_kind.is_pip_app());
+        assert!(!pip_kind.is_js_runner());
+        assert!(!pip_kind.is_appimage());
+        assert!(!pip_kind.is_cli_command());
+        assert_eq!(pip_kind.runner_badge(), "uv");
+        assert_eq!(pip_kind.extra_args(), &["--version".to_string()]);
+        assert_eq!(pip_kind.working_dir(), Some(&PathBuf::from("/tmp")));
+
+        let app_img = ManagedApp {
+            id: "img:1".to_string(),
+            name: "Demo".to_string(),
+            description: String::new(),
+            kind: AppKind::AppImage {
+                path: PathBuf::from("/tmp/Demo.AppImage"),
+                extra_args: Vec::new(),
+                working_dir: None,
+            },
+            launcher: None,
+            icon_path: None,
+            update: UpdateConfig::default(),
+            discovered_source: DiscoverySource::AppImageFolder,
+            favorite: false,
+            custom_port: None,
+            custom_url: None,
+            notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
+        };
+        assert!(app_img.effective_clean_library_env());
+
+        let mut pip_app = app_img;
+        pip_app.kind = pip_kind;
+        assert!(!pip_app.effective_clean_library_env());
+        assert!(pip_app.can_update());
+        pip_app.clean_library_env = Some(true);
+        assert!(pip_app.effective_clean_library_env());
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.ui_scale_percent, 100);
+        assert_eq!(cfg.clamped_ui_scale_percent(), 100);
+        cfg.ui_scale_percent = 50;
+        assert_eq!(cfg.clamped_ui_scale_percent(), 80);
+        cfg.ui_scale_percent = 220;
+        assert_eq!(cfg.clamped_ui_scale_percent(), 160);
     }
 }

@@ -25,6 +25,7 @@ use crate::updater::{SelfUpdateInfo, SELF_UPDATE_REPO_URL};
 #[derive(Default)]
 pub struct SettingsViewState {
     pub manual_folder_input: String,
+    pub manual_pip_dir_input: String,
 }
 
 pub struct SelfUpdateUiStatus<'a> {
@@ -43,6 +44,7 @@ pub enum SettingsAction {
     None,
     ChangedAndRescan,
     ChangedOnly,
+    SetUiScale(u16),
     RefreshRunners,
     ApplySelfUpdate,
     RestartAfterSelfUpdate,
@@ -68,7 +70,7 @@ pub fn show_settings_view(
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. Language & Theme
+            // 1. Language, Theme & UI Scale
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label(RichText::new(t(lang, TextKey::SectionAppearanceLang)).strong());
                 ui.add_space(4.0);
@@ -102,6 +104,42 @@ pub fn show_settings_view(
                     .changed()
                 {
                     action = SettingsAction::ChangedOnly;
+                }
+
+                ui.add_space(8.0);
+                let current_scale = config.clamped_ui_scale_percent();
+                let mut next_scale = current_scale;
+                ui.horizontal(|ui| {
+                    ui.label(t(lang, TextKey::FieldUiScale));
+                    ui.label(
+                        RichText::new(format!("{current_scale}%"))
+                            .monospace()
+                            .strong(),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut next_scale, 80..=160)
+                            .step_by(5.0)
+                            .suffix("%"),
+                    );
+                    for preset in [85u16, 100, 115, 125, 150] {
+                        if ui
+                            .selectable_label(current_scale == preset, format!("{preset}%"))
+                            .clicked()
+                        {
+                            next_scale = preset;
+                        }
+                    }
+                    if ui.small_button(t(lang, TextKey::BtnResetZoom)).clicked() {
+                        next_scale = 100;
+                    }
+                });
+                ui.label(RichText::new(t(lang, TextKey::UiScaleHint)).small().weak());
+                let clamped_next = next_scale.clamp(80, 160);
+                if clamped_next != current_scale {
+                    config.ui_scale_percent = clamped_next;
+                    action = SettingsAction::SetUiScale(clamped_next);
                 }
             });
 
@@ -344,6 +382,56 @@ pub fn show_settings_view(
                             if !config.appimage_folders.contains(&p) {
                                 config.appimage_folders.push(p);
                                 state.manual_folder_input.clear();
+                                action = SettingsAction::ChangedAndRescan;
+                            }
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 4b. Extra Python / Pip Bin Folders
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new(t(lang, TextKey::SettingExtraPipDirs)).strong());
+                ui.add_space(4.0);
+
+                let mut remove_pip_idx: Option<usize> = None;
+                for (idx, folder) in config.extra_pip_dirs.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("• {}", folder.display()));
+                        if ui.small_button(t(lang, TextKey::BtnRemoveFolder)).clicked() {
+                            remove_pip_idx = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = remove_pip_idx {
+                    config.extra_pip_dirs.remove(idx);
+                    action = SettingsAction::ChangedAndRescan;
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, TextKey::BtnAddFolder)).clicked() {
+                        if let Some(picked) = rfd::FileDialog::new().pick_folder() {
+                            if !config.extra_pip_dirs.contains(&picked) {
+                                config.extra_pip_dirs.push(picked);
+                                action = SettingsAction::ChangedAndRescan;
+                            }
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.manual_pip_dir_input)
+                            .desired_width(260.0)
+                            .hint_text(t(lang, TextKey::ManualFolderPlaceholder)),
+                    );
+                    if ui.button("+").clicked() {
+                        let trimmed = state.manual_pip_dir_input.trim();
+                        if !trimmed.is_empty() {
+                            let p = PathBuf::from(trimmed);
+                            if !config.extra_pip_dirs.contains(&p) {
+                                config.extra_pip_dirs.push(p);
+                                state.manual_pip_dir_input.clear();
                                 action = SettingsAction::ChangedAndRescan;
                             }
                         }

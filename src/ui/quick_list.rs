@@ -68,6 +68,18 @@ pub fn filter_and_sort_quick_apps<'a>(
             }
             let detail = match &app.kind {
                 AppKind::JsRunner { package, .. } => package.to_ascii_lowercase(),
+                AppKind::PipApp {
+                    package,
+                    installer,
+                    executable,
+                    ..
+                } => format!(
+                    "{} {} {}",
+                    installer.as_str(),
+                    package,
+                    executable.display()
+                )
+                .to_ascii_lowercase(),
                 AppKind::AppImage { path, .. } => path.to_string_lossy().to_ascii_lowercase(),
                 AppKind::CliCommand { command, .. } => command.to_ascii_lowercase(),
             };
@@ -510,6 +522,7 @@ pub fn show_quick_list_view(
                             let accent = accent_color_for_app(&app.kind);
                             let kind_label = match &app.kind {
                                 AppKind::JsRunner { runner, .. } => runner.executable_name(),
+                                AppKind::PipApp { installer, .. } => installer.badge(),
                                 AppKind::AppImage { .. } => "AppImage",
                                 AppKind::CliCommand { .. } => "CLI",
                             };
@@ -690,7 +703,9 @@ pub fn show_quick_list_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{DiscoverySource, JsRunnerKind, SequenceStep, UpdateConfig, VersionSpec};
+    use crate::models::{
+        DiscoverySource, JsRunnerKind, PipInstallerKind, SequenceStep, UpdateConfig, VersionSpec,
+    };
     use std::path::PathBuf;
 
     fn sample_app(id: &str, name: &str, kind: AppKind, favorite: bool) -> ManagedApp {
@@ -707,6 +722,9 @@ mod tests {
             custom_port: None,
             custom_url: None,
             notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
         }
     }
 
@@ -761,6 +779,19 @@ mod tests {
                 },
                 false,
             ),
+            sample_app(
+                "p",
+                "Open WebUI",
+                AppKind::PipApp {
+                    package: "open-webui".to_string(),
+                    executable: PathBuf::from("/home/u/.local/bin/open-webui"),
+                    installer: PipInstallerKind::Pipx,
+                    extra_args: vec![],
+                    working_dir: None,
+                    run_in_terminal: false,
+                },
+                false,
+            ),
         ];
 
         let mut running = HashMap::new();
@@ -780,7 +811,7 @@ mod tests {
 
         let ordered = filter_and_sort_quick_apps(&apps, &running, "");
         let ids: Vec<&str> = ordered.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, vec!["r", "f", "a", "z"]);
+        assert_eq!(ids, vec!["r", "f", "a", "p", "z"]);
 
         let cli_filtered = filter_and_sort_quick_apps(&apps, &running, "lemond");
         assert_eq!(cli_filtered.len(), 1);
@@ -793,6 +824,10 @@ mod tests {
         let pkg_filtered = filter_and_sort_quick_apps(&apps, &running, "inspector");
         assert_eq!(pkg_filtered.len(), 1);
         assert_eq!(pkg_filtered[0].id, "r");
+
+        let pip_filtered = filter_and_sort_quick_apps(&apps, &running, "pipx");
+        assert_eq!(pip_filtered.len(), 1);
+        assert_eq!(pip_filtered[0].id, "p");
     }
 
     #[test]

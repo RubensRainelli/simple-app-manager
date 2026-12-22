@@ -22,7 +22,9 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::launcher::make_executable;
-use crate::models::{AppKind, JsRunnerKind, ManagedApp, RunnerStatus, VersionSpec};
+use crate::models::{
+    AppKind, JsRunnerKind, ManagedApp, PipInstallerKind, RunnerStatus, VersionSpec,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateSource {
@@ -158,7 +160,7 @@ pub fn select_github_appimage_asset(
     Some(appimages[0].clone())
 }
 
-fn build_http_agent() -> ureq::Agent {
+pub fn build_http_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(120))
@@ -294,11 +296,12 @@ where
         download_url,
         dest_dir,
         Some(self_appimage_path),
+        None,
         progress_cb,
     )
 }
 
-/// Launches the updated AppImage cleanly without inheriting the old SquashFS mount env vars.
+/// Launches the updated AppImage cleanly without inheriting the old SquashFS mount or host library env vars.
 pub fn restart_self_appimage(appimage_path: &Path) -> Result<(), String> {
     if !appimage_path.is_file() {
         return Err(format!(
@@ -307,12 +310,9 @@ pub fn restart_self_appimage(appimage_path: &Path) -> Result<(), String> {
         ));
     }
     make_executable(appimage_path)?;
-    Command::new(appimage_path)
-        .env_remove("APPIMAGE")
-        .env_remove("APPDIR")
-        .env_remove("OWD")
-        .env_remove("ARGV0")
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(appimage_path);
+    crate::process_manager::apply_clean_env_to_command(&mut cmd, true, &[]);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -370,11 +370,12 @@ pub fn resolve_appimage_download_url(
     }
 }
 
-/// Downloads an AppImage safely to `.part` and atomically replaces `existing_path` (with backup rollback) or installs to `dest_dir`.
+/// Downloads an AppImage safely to `.part` and atomically replaces `existing_path` (with backup rollback) or installs to `dest_dir` with a canonical filename.
 pub fn download_appimage<F>(
     update_url: &str,
     dest_dir: &Path,
     existing_path: Option<&Path>,
+    preferred_filename: Option<&str>,
     progress_cb: F,
 ) -> Result<DownloadResult, String>
 where
@@ -392,7 +393,9 @@ where
                     dest_dir.display()
                 )
             })?;
-            dest_dir.join(filename)
+            let preferred = preferred_filename.unwrap_or("").trim();
+            let canonical_name = crate::scanner::canonical_appimage_filename(preferred, &filename);
+            dest_dir.join(canonical_name)
         }
     };
 
@@ -518,6 +521,7 @@ pub fn refresh_js_app(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::process_manager::apply_clean_env_to_command(&mut cmd, false, &[]);
 
     #[cfg(target_os = "windows")]
     {
@@ -557,6 +561,7 @@ pub fn refresh_js_app(
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            crate::process_manager::apply_clean_env_to_command(&mut view_cmd, false, &[]);
             if let Ok(view_out) = view_cmd.output() {
                 if view_out.status.success() {
                     let latest = String::from_utf8_lossy(&view_out.stdout).trim().to_string();
@@ -569,6 +574,107 @@ pub fn refresh_js_app(
         let reason = if stderr.is_empty() { stdout } else { stderr };
         Err(format!(
             "Refresh returned non-zero status for {pkg_arg}: {reason}"
+        ))
+    }
+}
+
+/// Upgrades a Python package installed via pip, pipx, or uv tool (manual action only).
+pub fn refresh_pip_app(
+    package: &str,
+    installer: PipInstallerKind,
+    enriched_path: &str,
+) -> Result<String, String> {
+    let pkg = package.trim();
+    if pkg.is_empty() {
+        return Err("Package name is empty".to_string());
+    }
+
+    let mut cmd = match installer {
+        PipInstallerKind::Pipx => {
+            let exe = which::which_in("pipx", Some(enriched_path), ".")
+                .unwrap_or_else(|_| PathBuf::from("pipx"));
+            let mut c = build_command(&exe);
+            c.args(["upgrade", pkg]);
+            c
+        }
+        PipInstallerKind::UvTool => {
+            let exe = which::which_in("uv", Some(enriched_path), ".")
+                .unwrap_or_else(|_| PathBuf::from("uv"));
+            let mut c = build_command(&exe);
+            c.args(["tool", "upgrade", pkg]);
+            c
+        }
+        PipInstallerKind::Pip => {
+            #[cfg(target_os = "windows")]
+            let candidates = ["python", "py", "python3"];
+            #[cfg(not(target_os = "windows"))]
+            let candidates = ["python3", "python"];
+
+            if let Some(py_exe) = candidates
+                .iter()
+                .find_map(|name| which::which_in(name, Some(enriched_path), ".").ok())
+            {
+                let mut c = build_command(&py_exe);
+                c.args(["-m", "pip", "install", "--user", "--upgrade", pkg]);
+                c
+            } else if let Ok(pip_exe) = which::which_in("pip3", Some(enriched_path), ".") {
+                let mut c = build_command(&pip_exe);
+                c.args(["install", "--user", "--upgrade", pkg]);
+                c
+            } else {
+                #[cfg(target_os = "windows")]
+                let fallback = "python";
+                #[cfg(not(target_os = "windows"))]
+                let fallback = "python3";
+                let mut c = build_command(Path::new(fallback));
+                c.args(["-m", "pip", "install", "--user", "--upgrade", pkg]);
+                c
+            }
+        }
+        PipInstallerKind::Venv => {
+            return Err(format!(
+                "'{pkg}' belongs to a virtual environment. Upgrade it using that venv's own pip executable."
+            ));
+        }
+    };
+
+    cmd.env("PATH", enriched_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::process_manager::apply_clean_env_to_command(&mut cmd, false, &[]);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed upgrading {pkg} via {}: {e}", installer.as_str()))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if output.status.success() {
+        let last_line = stdout
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or("");
+        if last_line.is_empty() {
+            Ok(format!("{pkg} upgraded via {}", installer.as_str()))
+        } else {
+            Ok(format!("{pkg}: {last_line}"))
+        }
+    } else {
+        let reason = if stderr.is_empty() { stdout } else { stderr };
+        Err(format!(
+            "Upgrade failed for {pkg} via {}: {reason}",
+            installer.as_str()
         ))
     }
 }
@@ -702,5 +808,14 @@ mod tests {
             append_path_suffix(Path::new("/tmp/SimpleAppManager"), ".bak"),
             PathBuf::from("/tmp/SimpleAppManager.bak")
         );
+    }
+
+    #[test]
+    fn refresh_pip_app_rejects_venv_and_empty_name() {
+        let venv_err = refresh_pip_app("my-tool", PipInstallerKind::Venv, "/usr/bin").unwrap_err();
+        assert!(venv_err
+            .to_ascii_lowercase()
+            .contains("virtual environment"));
+        assert!(refresh_pip_app("   ", PipInstallerKind::Pip, "/usr/bin").is_err());
     }
 }

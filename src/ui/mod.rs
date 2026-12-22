@@ -21,35 +21,38 @@ pub mod terminal_tab;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Vec2};
 
+use crate::daemon::{DaemonClient, DaemonEvent, DaemonRequest, UiWindowMode};
 use crate::i18n::{
-    app_added_toast, app_launched_toast, app_stopped_toast, appimage_moved_toast,
-    filter_label_with_count, format_memory_mb, launcher_removed_toast, launcher_saved_toast,
-    resolve_language, running_on_port, self_update_available_text, self_update_ready_text,
-    seq_completed_toast, seq_step_progress_text, t, update_done_toast, TextKey,
+    app_added_toast, app_launched_toast, app_stopped_toast, appimage_moved_toast, format_memory_mb,
+    launcher_removed_toast, launcher_saved_toast, resolve_language, running_on_port,
+    self_update_available_text, self_update_ready_text, seq_completed_toast,
+    seq_step_progress_text, t, update_done_toast, TextKey,
 };
 use crate::launcher::{
-    create_or_update_launcher, move_appimage_to_dir, prepare_launcher_icon, remove_launcher,
-    LauncherPaths,
+    create_or_update_launcher, fetch_and_save_web_icon, is_http_url, move_appimage_to_dir_named,
+    prepare_launcher_icon, remove_launcher, rename_managed_appimage_if_needed, LauncherPaths,
 };
 use crate::license::{current_epoch_secs, is_acceptance_valid};
 use crate::models::{
-    slugify, AppConfig, AppFilter, AppKind, AppSequence, CliCheckStatus, DiscoverySource, Language,
+    slugify, AppConfig, AppKind, AppSequence, CliCheckStatus, DiscoverySource, Language,
     LanguagePreference, ManagedApp, RunnerStatus, RunningAppState, SequenceStepTarget,
     SystemDesktopApp, UpdateConfig,
 };
-use crate::process_manager::{open_url_in_browser, snapshots_meaningfully_differ, ProcessManager};
+use crate::process_manager::{
+    open_url_in_browser, snapshots_meaningfully_differ, trim_process_heap, ProcessManager,
+};
 use crate::scanner::{
-    build_enriched_path, clean_appimage_display_name, dedicated_applications_dir,
-    default_appimage_folders, is_path_in_downloads_dir, is_path_inside_any_dir, probe_cli_target,
-    scan_all, scan_system_desktop_apps, verify_cli_command, CliProbeResult,
+    build_enriched_path, canonical_appimage_filename, clean_appimage_display_name,
+    dedicated_applications_dir, default_appimage_folders, is_path_in_downloads_dir,
+    is_path_inside_any_dir, probe_cli_target, scan_all, scan_system_desktop_apps,
+    verify_cli_command, CliProbeResult,
 };
 use crate::sequence::{
     create_or_update_sequence_launcher, execute_sequence, remove_sequence_launcher,
@@ -58,10 +61,11 @@ use crate::storage::Storage;
 use crate::tray::{TrayEvent, TrayHandle, TrayRunningItem, TrayStateSnapshot};
 use crate::updater::{
     apply_self_appimage_update, check_self_update, current_self_appimage_path, download_appimage,
-    refresh_js_app, restart_self_appimage, DownloadResult, SelfUpdateInfo, CURRENT_APP_VERSION,
+    refresh_js_app, refresh_pip_app, restart_self_appimage, DownloadResult, SelfUpdateInfo,
+    CURRENT_APP_VERSION,
 };
 
-use self::icons::{accent_color_for_app, AppIconCache};
+use self::icons::{accent_color_for_app, window_icon_data, AppIconCache};
 use self::modals::{
     show_about_license_view, show_add_appimage_view, show_add_js_view, show_launcher_editor_modal,
     show_move_appimage_prompt, show_pefl_gate, AboutAction, AddAppImageAction, AddAppImageState,
@@ -72,6 +76,109 @@ use self::quick_list::{show_quick_list_view, QuickListAction, QuickListState};
 use self::settings::{show_settings_view, SelfUpdateUiStatus, SettingsAction, SettingsViewState};
 use self::terminal_tab::{show_terminal_and_sequences_tab, TerminalTabAction, TerminalTabState};
 
+/// Startup configuration passed from `main.rs` (standalone, quick-list, or daemon GUI child).
+#[derive(Debug, Clone)]
+pub struct UiStartOptions {
+    pub initial_mode: UiWindowMode,
+    pub daemon_sock: Option<PathBuf>,
+}
+
+impl UiStartOptions {
+    pub fn standalone(mode: UiWindowMode) -> Self {
+        Self {
+            initial_mode: mode,
+            daemon_sock: None,
+        }
+    }
+
+    pub fn daemon_child(mode: UiWindowMode, sock: PathBuf) -> Self {
+        Self {
+            initial_mode: mode,
+            daemon_sock: Some(sock),
+        }
+    }
+}
+
+/// Launches the `eframe` desktop GUI in standalone mode or attached to the Linux tray daemon.
+pub fn run_app(opts: UiStartOptions) -> eframe::Result<()> {
+    let storage = Storage::new().expect("Unable to initialize Simple App Manager data directories");
+    let mut config = storage.load_config();
+    let clamped_zoom = config.clamped_ui_scale_percent();
+    config.ui_scale_percent = clamped_zoom;
+    let zoom = (clamped_zoom as f32 / 100.0).max(0.8);
+    let lang = resolve_language(config.language);
+
+    let (init_size, min_size) = match opts.initial_mode {
+        UiWindowMode::Quick => (
+            [460.0_f32, 580.0_f32],
+            [380.0_f32 / zoom.max(1.0), 440.0_f32 / zoom.max(1.0)],
+        ),
+        UiWindowMode::Full => (
+            [1040.0_f32, 720.0_f32],
+            [720.0_f32 / zoom.max(1.0), 500.0_f32 / zoom.max(1.0)],
+        ),
+    };
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(t(lang, TextKey::AppTitle))
+            .with_inner_size(init_size)
+            .with_min_inner_size(min_size)
+            .with_icon(Arc::new(window_icon_data())),
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Simple App Manager",
+        native_options,
+        Box::new(move |cc| {
+            let (tray, tray_rx, tray_fallback_reason, daemon_client, daemon_rx, is_daemon_child) =
+                if let Some(sock_path) = opts.daemon_sock {
+                    let ctx_clone = cc.egui_ctx.clone();
+                    match DaemonClient::connect(&sock_path, move || {
+                        ctx_clone.request_repaint();
+                    }) {
+                        Ok((client, rx)) => {
+                            let _ = client.send(&DaemonRequest::RequestSnapshot);
+                            (None, None, None, Some(client), Some(rx), true)
+                        }
+                        Err(err) => {
+                            log::error!("Failed connecting to tray daemon IPC: {err}");
+                            (None, None, Some(err), None, None, true)
+                        }
+                    }
+                } else {
+                    let (tray, tray_rx, reason) = TrayHandle::spawn(
+                        TrayStateSnapshot {
+                            language: lang,
+                            window_visible: true,
+                            quick_list_open: opts.initial_mode == UiWindowMode::Quick,
+                            running_apps: Vec::new(),
+                        },
+                        cc.egui_ctx.clone(),
+                    );
+                    (tray, Some(tray_rx), reason, None, None, false)
+                };
+
+            Ok(Box::new(SimpleAppManagerApp::new(
+                cc,
+                storage,
+                config,
+                tray,
+                tray_rx,
+                tray_fallback_reason,
+                daemon_client,
+                daemon_rx,
+                is_daemon_child,
+                opts.initial_mode,
+            )))
+        }),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Apps,
@@ -80,6 +187,16 @@ enum ActiveTab {
     AddAppImage,
     Settings,
     License,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DashboardFilter {
+    #[default]
+    All,
+    WithLauncher,
+    WithoutLauncher,
+    Pip,
+    Running,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +209,30 @@ struct ToastMessage {
     text: String,
     level: ToastLevel,
     created_at: Instant,
+}
+
+struct PollerWake {
+    apps: Vec<ManagedApp>,
+    visible: bool,
+    fast_until: Option<Instant>,
+    wake_now: bool,
+    stop: bool,
+}
+
+#[derive(Debug, Clone)]
+enum IconFetchTarget {
+    LauncherEditor,
+    AddJs,
+    AddPip,
+    AddAppImage,
+    SequenceEditor,
+    SaveAppIcon {
+        app_id: String,
+        create_launcher: bool,
+    },
+    SaveSequenceIcon {
+        seq_id: String,
+    },
 }
 
 enum BgMessage {
@@ -122,6 +263,8 @@ enum BgMessage {
         display_name: String,
         update_url: String,
         custom_icon: Option<PathBuf>,
+        custom_icon_url: Option<String>,
+        linux_png_icon_fallback: bool,
         create_launcher: bool,
     },
     AppImageUpdateCompleted {
@@ -131,6 +274,14 @@ enum BgMessage {
     JsRefreshCompleted {
         app_id: String,
         result: Result<String, String>,
+    },
+    PipRefreshCompleted {
+        app_id: String,
+        result: Result<String, String>,
+    },
+    IconFetched {
+        target: IconFetchTarget,
+        result: Result<PathBuf, String>,
     },
     SelfUpdateChecked(Result<SelfUpdateInfo, String>),
     SelfUpdateProgress {
@@ -159,15 +310,13 @@ pub struct SimpleAppManagerApp {
     updating_app_ids: HashSet<String>,
 
     process_manager: Arc<Mutex<ProcessManager>>,
-    poller_apps: Arc<Mutex<Vec<ManagedApp>>>,
-    window_visible_flag: Arc<AtomicBool>,
-    fast_poll_until: Arc<Mutex<Option<Instant>>>,
+    poller_wake: Arc<(Mutex<PollerWake>, Condvar)>,
 
     launcher_paths: LauncherPaths,
     icon_cache: AppIconCache,
 
     active_tab: ActiveTab,
-    filter: AppFilter,
+    filter: DashboardFilter,
     search_query: String,
     scanning: bool,
     toast: Option<ToastMessage>,
@@ -175,14 +324,18 @@ pub struct SimpleAppManagerApp {
     pending_browser_open: HashMap<String, Instant>,
 
     tray: Option<TrayHandle>,
-    tray_rx: Receiver<TrayEvent>,
+    tray_rx: Option<Receiver<TrayEvent>>,
     tray_fallback_reason: Option<String>,
     last_tray_snapshot: Option<TrayStateSnapshot>,
+    daemon_client: Option<DaemonClient>,
+    daemon_rx: Option<Receiver<DaemonEvent>>,
+    is_daemon_child: bool,
     window_visible: bool,
     quick_list_mode: bool,
     quick_list_state: QuickListState,
     saved_full_window_size: Vec2,
     quitting_for_real: bool,
+    pending_zoom_percent: Option<u16>,
 
     bg_tx: Sender<BgMessage>,
     bg_rx: Receiver<BgMessage>,
@@ -208,14 +361,21 @@ pub struct SimpleAppManagerApp {
 }
 
 impl SimpleAppManagerApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         storage: Storage,
-        config: AppConfig,
+        mut config: AppConfig,
         tray: Option<TrayHandle>,
-        tray_rx: Receiver<TrayEvent>,
+        tray_rx: Option<Receiver<TrayEvent>>,
         tray_fallback_reason: Option<String>,
+        daemon_client: Option<DaemonClient>,
+        daemon_rx: Option<Receiver<DaemonEvent>>,
+        is_daemon_child: bool,
+        initial_mode: UiWindowMode,
     ) -> Self {
+        let clamped_zoom = config.clamped_ui_scale_percent();
+        config.ui_scale_percent = clamped_zoom;
         let lang = resolve_language(config.language);
         let pefl_approved = is_acceptance_valid(config.pefl_accepted_at, current_epoch_secs());
         let pefl_gate = PeflGateState::new(lang);
@@ -228,9 +388,16 @@ impl SimpleAppManagerApp {
         let process_manager = Arc::new(Mutex::new(ProcessManager::new(
             storage.pid_dir().to_path_buf(),
         )));
-        let poller_apps = Arc::new(Mutex::new(apps.clone()));
-        let window_visible_flag = Arc::new(AtomicBool::new(true));
-        let fast_poll_until = Arc::new(Mutex::new(Some(Instant::now() + Duration::from_secs(6))));
+        let poller_wake = Arc::new((
+            Mutex::new(PollerWake {
+                apps: apps.clone(),
+                visible: true,
+                fast_until: Some(Instant::now() + Duration::from_secs(6)),
+                wake_now: true,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
 
         let (bg_tx, bg_rx) = mpsc::channel();
         let default_appimage_dir = default_appimage_folders()
@@ -238,6 +405,7 @@ impl SimpleAppManagerApp {
             .next()
             .unwrap_or_else(|| PathBuf::from("."));
         let self_appimage_path = current_self_appimage_path();
+        let quick_list_mode = initial_mode == UiWindowMode::Quick && pefl_approved;
 
         let mut app = Self {
             storage,
@@ -253,13 +421,11 @@ impl SimpleAppManagerApp {
             running_sequences: HashMap::new(),
             updating_app_ids: HashSet::new(),
             process_manager,
-            poller_apps,
-            window_visible_flag,
-            fast_poll_until,
+            poller_wake,
             launcher_paths,
             icon_cache: AppIconCache::default(),
             active_tab: ActiveTab::Apps,
-            filter: AppFilter::All,
+            filter: DashboardFilter::All,
             search_query: String::new(),
             scanning: false,
             toast: None,
@@ -268,11 +434,18 @@ impl SimpleAppManagerApp {
             tray_rx,
             tray_fallback_reason,
             last_tray_snapshot: None,
+            daemon_client,
+            daemon_rx,
+            is_daemon_child,
             window_visible: true,
-            quick_list_mode: false,
-            quick_list_state: QuickListState::default(),
+            quick_list_mode,
+            quick_list_state: QuickListState {
+                focus_search: quick_list_mode,
+                ..QuickListState::default()
+            },
             saved_full_window_size: egui::vec2(1040.0, 720.0),
             quitting_for_real: false,
+            pending_zoom_percent: Some(clamped_zoom),
             bg_tx,
             bg_rx,
             launcher_editor: None,
@@ -295,8 +468,11 @@ impl SimpleAppManagerApp {
         };
 
         app.apply_theme(&cc.egui_ctx);
+        cc.egui_ctx.set_zoom_factor(clamped_zoom as f32 / 100.0);
         app.start_background_scan(&cc.egui_ctx);
-        app.start_process_poller(&cc.egui_ctx);
+        if !app.is_daemon_child {
+            app.start_process_poller(&cc.egui_ctx);
+        }
         // Self-update check executes automatically ONCE at startup only
         if app.config.check_self_updates_on_startup {
             app.start_self_update_check(&cc.egui_ctx);
@@ -310,6 +486,44 @@ impl SimpleAppManagerApp {
             ctx.set_visuals(egui::Visuals::dark());
         } else {
             ctx.set_visuals(egui::Visuals::light());
+        }
+    }
+
+    fn apply_ui_scale(&mut self, ctx: &egui::Context, percent: u16) {
+        let clamped = percent.clamp(80, 160);
+        self.config.ui_scale_percent = clamped;
+        self.pending_zoom_percent = Some(clamped);
+        ctx.set_zoom_factor(clamped as f32 / 100.0);
+        let _ = self.storage.save_config(&self.config);
+        let zoom = (clamped as f32 / 100.0).max(1.0);
+        let min_size = if self.quick_list_mode {
+            egui::vec2(380.0 / zoom, 440.0 / zoom)
+        } else {
+            egui::vec2(720.0 / zoom, 500.0 / zoom)
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size));
+    }
+
+    fn sync_zoom_from_ctx(&mut self, ctx: &egui::Context) {
+        let current = ctx.zoom_factor();
+        if !current.is_finite() || current <= 0.0 {
+            return;
+        }
+        let raw_pct = (current * 100.0).round() as i32;
+        if let Some(pending) = self.pending_zoom_percent {
+            if raw_pct == pending as i32 {
+                self.pending_zoom_percent = None;
+            }
+            return;
+        }
+        let clamped = raw_pct.clamp(80, 160) as u16;
+        if raw_pct != clamped as i32 {
+            self.pending_zoom_percent = Some(clamped);
+            ctx.set_zoom_factor(clamped as f32 / 100.0);
+        }
+        if clamped != self.config.ui_scale_percent {
+            self.config.ui_scale_percent = clamped;
+            let _ = self.storage.save_config(&self.config);
         }
     }
 
@@ -340,22 +554,24 @@ impl SimpleAppManagerApp {
     }
 
     fn sync_poller_apps(&self) {
-        if let Ok(mut guard) = self.poller_apps.lock() {
-            *guard = self.apps.clone();
+        let (lock, _) = &*self.poller_wake;
+        if let Ok(mut guard) = lock.lock() {
+            guard.apps = self.apps.clone();
         }
     }
 
     fn bump_fast_poll(&self) {
-        if let Ok(mut guard) = self.fast_poll_until.lock() {
-            *guard = Some(Instant::now() + Duration::from_secs(15));
+        let (lock, cvar) = &*self.poller_wake;
+        if let Ok(mut guard) = lock.lock() {
+            guard.fast_until = Some(Instant::now() + Duration::from_secs(15));
+            guard.wake_now = true;
+            cvar.notify_all();
         }
     }
 
     fn start_process_poller(&self, ctx: &egui::Context) {
         let pm = Arc::clone(&self.process_manager);
-        let poller_apps = Arc::clone(&self.poller_apps);
-        let visible_flag = Arc::clone(&self.window_visible_flag);
-        let fast_poll = Arc::clone(&self.fast_poll_until);
+        let poller_wake = Arc::clone(&self.poller_wake);
         let tx = self.bg_tx.clone();
         let ctx_clone = ctx.clone();
         let base_interval_ms = self.config.poll_interval_ms.max(1500);
@@ -363,11 +579,25 @@ impl SimpleAppManagerApp {
         thread::spawn(move || {
             let mut last_snapshot: HashMap<String, RunningAppState> = HashMap::new();
             let mut sent_once = false;
+            let mut was_idle_trimmed = false;
             loop {
-                let apps = poller_apps.lock().map(|g| g.clone()).unwrap_or_default();
-                let visible = visible_flag.load(Ordering::Relaxed);
+                let (apps, visible) = {
+                    let (lock, _) = &*poller_wake;
+                    let Ok(mut guard) = lock.lock() else {
+                        break;
+                    };
+                    if guard.stop {
+                        break;
+                    }
+                    guard.wake_now = false;
+                    if guard.fast_until.is_some_and(|t| Instant::now() >= t) {
+                        guard.fast_until = None;
+                    }
+                    (guard.apps.clone(), guard.visible)
+                };
+
                 let snapshot = if let Ok(mut guard) = pm.lock() {
-                    let snap = guard.refresh_running_states(&apps);
+                    let snap = guard.refresh_running_states_with_options(&apps, visible);
                     if !visible && snap.is_empty() {
                         guard.clear_cached_system();
                     }
@@ -375,6 +605,15 @@ impl SimpleAppManagerApp {
                 } else {
                     HashMap::new()
                 };
+
+                if !visible && snapshot.is_empty() {
+                    if !was_idle_trimmed {
+                        trim_process_heap();
+                        was_idle_trimmed = true;
+                    }
+                } else {
+                    was_idle_trimmed = false;
+                }
 
                 if !sent_once || snapshots_meaningfully_differ(&last_snapshot, &snapshot, visible) {
                     if tx
@@ -388,57 +627,51 @@ impl SimpleAppManagerApp {
                 }
                 last_snapshot = snapshot;
 
-                let in_fast = fast_poll
-                    .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .is_some_and(|until| Instant::now() < until);
+                let (lock, cvar) = &*poller_wake;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                if guard.stop {
+                    break;
+                }
+                if guard.wake_now {
+                    continue;
+                }
+                let in_fast = guard.fast_until.is_some_and(|until| Instant::now() < until);
                 let target_wait = if in_fast {
                     Duration::from_millis(1500)
-                } else if visible && !last_snapshot.is_empty() {
+                } else if guard.visible && !last_snapshot.is_empty() {
                     Duration::from_millis(base_interval_ms)
-                } else if visible {
+                } else if guard.visible {
                     Duration::from_secs(8)
                 } else if !last_snapshot.is_empty() {
                     Duration::from_secs(10)
                 } else {
                     Duration::from_secs(20)
                 };
-
-                let mut elapsed = Duration::ZERO;
-                let step = Duration::from_secs(1);
-                while elapsed < target_wait {
-                    let chunk = (target_wait - elapsed).min(step);
-                    thread::sleep(chunk);
-                    elapsed += chunk;
-                    let now_visible = visible_flag.load(Ordering::Relaxed);
-                    let now_fast = fast_poll
-                        .lock()
-                        .ok()
-                        .and_then(|g| *g)
-                        .is_some_and(|until| Instant::now() < until);
-                    if (!visible && now_visible) || (!in_fast && now_fast) {
-                        break;
-                    }
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, target_wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if guard.stop {
+                    break;
                 }
             }
         });
     }
 
-    fn trigger_immediate_process_refresh(&self, ctx: &egui::Context) {
-        let pm = Arc::clone(&self.process_manager);
-        let apps = self.apps.clone();
-        let tx = self.bg_tx.clone();
-        let ctx_clone = ctx.clone();
-        thread::spawn(move || {
-            let snapshot = if let Ok(mut guard) = pm.lock() {
-                guard.refresh_running_states(&apps)
-            } else {
-                HashMap::new()
-            };
-            let _ = tx.send(BgMessage::ProcessSnapshot(snapshot));
-            ctx_clone.request_repaint();
-        });
+    fn trigger_immediate_process_refresh(&self, _ctx: &egui::Context) {
+        if let Some(client) = &self.daemon_client {
+            let _ = client.send(&DaemonRequest::RequestSnapshot);
+            return;
+        }
+        let (lock, cvar) = &*self.poller_wake;
+        if let Ok(mut guard) = lock.lock() {
+            guard.apps = self.apps.clone();
+            guard.wake_now = true;
+            cvar.notify_all();
+        }
     }
 
     fn save_all_state(&self) {
@@ -446,9 +679,15 @@ impl SimpleAppManagerApp {
         let _ = self.storage.save_config(&self.config);
         let _ = self.storage.save_apps(&self.apps);
         let _ = self.storage.save_sequences(&self.sequences);
+        if let Some(client) = &self.daemon_client {
+            let _ = client.send(&DaemonRequest::ReloadState);
+        }
     }
 
     fn sync_tray(&mut self) {
+        if self.tray.is_none() {
+            return;
+        }
         let mut running_items: Vec<TrayRunningItem> = self
             .apps
             .iter()
@@ -486,13 +725,47 @@ impl SimpleAppManagerApp {
         self.lang = resolve_language(next);
         self.pefl_gate.view_language = self.lang;
         let _ = self.storage.save_config(&self.config);
+        if let Some(client) = &self.daemon_client {
+            let _ = client.send(&DaemonRequest::ReloadState);
+        }
         self.sync_tray();
+    }
+
+    fn quit_app(&mut self, ctx: &egui::Context) {
+        self.save_all_state();
+        self.quitting_for_real = true;
+        {
+            let (lock, cvar) = &*self.poller_wake;
+            if let Ok(mut guard) = lock.lock() {
+                guard.stop = true;
+                guard.wake_now = true;
+                cvar.notify_all();
+            }
+        }
+        if let Some(client) = &self.daemon_client {
+            let _ = client.send(&DaemonRequest::QuitDaemon);
+        }
+        if let Some(tray) = &mut self.tray {
+            tray.shutdown();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn launch_app_by_id(&mut self, app_id: &str, ctx: &egui::Context) {
         let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() else {
             return;
         };
+        if let Some(client) = &self.daemon_client {
+            if let Err(err) = client.send(&DaemonRequest::LaunchApp {
+                app_id: app.id.clone(),
+            }) {
+                self.set_toast(err, ToastLevel::Error);
+            } else if self.config.auto_open_browser_on_launch {
+                self.pending_browser_open
+                    .insert(app.id.clone(), Instant::now());
+            }
+            return;
+        }
         let enriched = build_enriched_path();
         let res = if let Ok(mut guard) = self.process_manager.lock() {
             guard.launch_app(&app, &enriched, &self.runners)
@@ -526,6 +799,15 @@ impl SimpleAppManagerApp {
         let Some(state) = self.running_states.get(app_id).cloned() else {
             return;
         };
+        if let Some(client) = &self.daemon_client {
+            if let Err(err) = client.send(&DaemonRequest::StopApp {
+                app_id: app.id.clone(),
+                force,
+            }) {
+                self.set_toast(err, ToastLevel::Error);
+            }
+            return;
+        }
 
         let res = if let Ok(mut guard) = self.process_manager.lock() {
             if force {
@@ -547,7 +829,10 @@ impl SimpleAppManagerApp {
                 self.trigger_immediate_process_refresh(ctx);
             }
             Err(err) => {
+                // Keep app in running_states so the user can click Force Kill.
                 self.set_toast(err, ToastLevel::Error);
+                self.bump_fast_poll();
+                self.trigger_immediate_process_refresh(ctx);
             }
         }
     }
@@ -559,6 +844,20 @@ impl SimpleAppManagerApp {
         let Some(seq) = self.sequences.iter().find(|s| s.id == seq_id).cloned() else {
             return;
         };
+        if let Some(client) = &self.daemon_client {
+            if let Err(err) = client.send(&DaemonRequest::RunSequence {
+                seq_id: seq.id.clone(),
+            }) {
+                self.set_toast(err, ToastLevel::Error);
+            } else {
+                let total = seq.steps.len().max(1);
+                self.running_sequences.insert(
+                    seq.id.clone(),
+                    seq_step_progress_text(self.lang, 1, total, &seq.name),
+                );
+            }
+            return;
+        }
         let total = seq.steps.len().max(1);
         self.running_sequences.insert(
             seq.id.clone(),
@@ -604,6 +903,13 @@ impl SimpleAppManagerApp {
     }
 
     fn stop_sequence_by_id(&mut self, seq_id: &str, ctx: &egui::Context) {
+        if let Some(client) = &self.daemon_client {
+            if self.running_sequences.contains_key(seq_id) {
+                let _ = client.send(&DaemonRequest::StopSequence {
+                    seq_id: seq_id.to_string(),
+                });
+            }
+        }
         let step_ids: Vec<String> = self
             .sequences
             .iter()
@@ -657,7 +963,7 @@ impl SimpleAppManagerApp {
 
                 thread::spawn(move || {
                     let result =
-                        download_appimage(&url, &dest_dir, Some(&existing_path), |_, _| {});
+                        download_appimage(&url, &dest_dir, Some(&existing_path), None, |_, _| {});
                     let _ = tx.send(BgMessage::AppImageUpdateCompleted {
                         app_id: id_clone,
                         result,
@@ -672,6 +978,22 @@ impl SimpleAppManagerApp {
                 thread::spawn(move || {
                     let result = refresh_js_app(&app, &enriched, &runners);
                     let _ = tx.send(BgMessage::JsRefreshCompleted {
+                        app_id: id_clone,
+                        result,
+                    });
+                    ctx_clone.request_repaint();
+                });
+            }
+            AppKind::PipApp {
+                package, installer, ..
+            } => {
+                let package = package.clone();
+                let installer = *installer;
+                let enriched = build_enriched_path();
+                let id_clone = app.id.clone();
+                thread::spawn(move || {
+                    let result = refresh_pip_app(&package, installer, &enriched);
+                    let _ = tx.send(BgMessage::PipRefreshCompleted {
                         app_id: id_clone,
                         result,
                     });
@@ -695,6 +1017,46 @@ impl SimpleAppManagerApp {
         }
     }
 
+    fn start_icon_fetch(
+        &mut self,
+        url: String,
+        slug: String,
+        target: IconFetchTarget,
+        ctx: &egui::Context,
+    ) {
+        match &target {
+            IconFetchTarget::LauncherEditor => {
+                if let Some(ed) = &mut self.launcher_editor {
+                    ed.icon_fetching = true;
+                }
+            }
+            IconFetchTarget::AddJs => {
+                self.add_js_state.icon_fetching = true;
+            }
+            IconFetchTarget::AddPip => {
+                self.add_js_state.pip_icon_fetching = true;
+            }
+            IconFetchTarget::AddAppImage => {
+                self.add_appimage_state.icon_fetching = true;
+            }
+            IconFetchTarget::SequenceEditor => {
+                if let Some(ed) = &mut self.terminal_tab_state.seq_editor {
+                    ed.icon_fetching = true;
+                }
+            }
+            IconFetchTarget::SaveAppIcon { .. } | IconFetchTarget::SaveSequenceIcon { .. } => {}
+        }
+
+        let icons_dir = self.active_icons_dir().to_path_buf();
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let result = fetch_and_save_web_icon(&url, &icons_dir, &slug);
+            let _ = tx.send(BgMessage::IconFetched { target, result });
+            ctx_clone.request_repaint();
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_appimage_download(
         &mut self,
@@ -703,24 +1065,44 @@ impl SimpleAppManagerApp {
         display_name: String,
         save_update_url: String,
         custom_icon: Option<PathBuf>,
+        custom_icon_url: Option<String>,
+        linux_png_icon_fallback: bool,
         create_launcher: bool,
         ctx: &egui::Context,
     ) {
         let tx = self.bg_tx.clone();
         let ctx_clone = ctx.clone();
+        let fallback_name = url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("app.AppImage");
+        let preferred_filename = if display_name.trim().is_empty() {
+            None
+        } else {
+            Some(canonical_appimage_filename(&display_name, fallback_name))
+        };
 
         thread::spawn(move || {
             let tx_prog = tx.clone();
             let ctx_prog = ctx_clone.clone();
-            let result = download_appimage(&url, &target_folder, None, move |bytes, total| {
-                let _ = tx_prog.send(BgMessage::DownloadProgress { bytes, total });
-                ctx_prog.request_repaint();
-            });
+            let result = download_appimage(
+                &url,
+                &target_folder,
+                None,
+                preferred_filename.as_deref(),
+                move |bytes, total| {
+                    let _ = tx_prog.send(BgMessage::DownloadProgress { bytes, total });
+                    ctx_prog.request_repaint();
+                },
+            );
             let _ = tx.send(BgMessage::AppImageInstallCompleted {
                 result,
                 display_name,
                 update_url: save_update_url,
                 custom_icon,
+                custom_icon_url,
+                linux_png_icon_fallback,
                 create_launcher,
             });
             ctx_clone.request_repaint();
@@ -783,6 +1165,14 @@ impl SimpleAppManagerApp {
         let Some(appimage_path) = self.self_appimage_path.clone() else {
             return;
         };
+        if let Some(client) = &self.daemon_client {
+            let _ = client.send(&DaemonRequest::RestartSelf {
+                path: appimage_path,
+            });
+            self.quitting_for_real = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         match restart_self_appimage(&appimage_path) {
             Ok(()) => {
                 self.quitting_for_real = true;
@@ -798,7 +1188,8 @@ impl SimpleAppManagerApp {
     }
 
     fn drain_background_messages(&mut self, ctx: &egui::Context) {
-        while let Ok(msg) = self.bg_rx.try_recv() {
+        let messages: Vec<BgMessage> = self.bg_rx.try_iter().collect();
+        for msg in messages {
             match msg {
                 BgMessage::ScanCompleted { apps, runners } => {
                     self.apps = apps;
@@ -809,27 +1200,11 @@ impl SimpleAppManagerApp {
                     self.save_all_state();
                     self.bump_fast_poll();
                     self.trigger_immediate_process_refresh(ctx);
+                    trim_process_heap();
                 }
                 BgMessage::ProcessSnapshot(snapshot) => {
                     self.running_states = snapshot;
-
-                    // Auto-open browser once if requested right after launch
-                    let now = Instant::now();
-                    self.pending_browser_open
-                        .retain(|_, t| now.duration_since(*t) <= Duration::from_secs(25));
-                    let mut opened_ids = Vec::new();
-                    for app_id in self.pending_browser_open.keys() {
-                        if let Some(st) = self.running_states.get(app_id) {
-                            if let Some(url) = &st.primary_url {
-                                let _ = open_url_in_browser(url);
-                                opened_ids.push(app_id.clone());
-                            }
-                        }
-                    }
-                    for id in opened_ids {
-                        self.pending_browser_open.remove(&id);
-                    }
-
+                    self.auto_open_pending_browsers();
                     self.sync_tray();
                 }
                 BgMessage::DesktopAppsScanned(dapps) => {
@@ -873,6 +1248,8 @@ impl SimpleAppManagerApp {
                     display_name,
                     update_url,
                     custom_icon,
+                    custom_icon_url,
+                    linux_png_icon_fallback,
                     create_launcher,
                 } => {
                     self.add_appimage_state.downloading = false;
@@ -888,8 +1265,13 @@ impl SimpleAppManagerApp {
                             } else {
                                 display_name
                             };
+                            let stem = dl
+                                .installed_path
+                                .file_stem()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(fname);
                             let mut app = ManagedApp {
-                                id: format!("appimage:{}", slugify(fname)),
+                                id: format!("appimage:{}", slugify(stem)),
                                 name: title.clone(),
                                 description: format!("AppImage ({})", dl.installed_path.display()),
                                 kind: AppKind::AppImage {
@@ -909,9 +1291,12 @@ impl SimpleAppManagerApp {
                                 custom_port: None,
                                 custom_url: None,
                                 notes: String::new(),
+                                clean_library_env: None,
+                                custom_env_vars: Vec::new(),
+                                linux_png_icon_fallback,
                             };
 
-                            if create_launcher {
+                            if create_launcher && custom_icon_url.is_none() {
                                 let enriched = build_enriched_path();
                                 if let Err(e) = create_or_update_launcher(
                                     &mut app,
@@ -938,9 +1323,24 @@ impl SimpleAppManagerApp {
                                 self.icon_cache.invalidate(p);
                             }
 
+                            let app_id = app.id.clone();
+                            let app_slug = app.slug();
                             self.apps.retain(|a| a.id != app.id);
                             self.apps.push(app);
                             self.save_all_state();
+
+                            if let Some(icon_url) = custom_icon_url {
+                                self.start_icon_fetch(
+                                    icon_url,
+                                    app_slug,
+                                    IconFetchTarget::SaveAppIcon {
+                                        app_id,
+                                        create_launcher,
+                                    },
+                                    ctx,
+                                );
+                            }
+
                             self.add_appimage_state.download_url.clear();
                             self.add_appimage_state.name.clear();
                             self.add_appimage_state.custom_icon.clear();
@@ -975,7 +1375,8 @@ impl SimpleAppManagerApp {
                         }
                     }
                 }
-                BgMessage::JsRefreshCompleted { app_id, result } => {
+                BgMessage::JsRefreshCompleted { app_id, result }
+                | BgMessage::PipRefreshCompleted { app_id, result } => {
                     self.updating_app_ids.remove(&app_id);
                     match result {
                         Ok(detail) => {
@@ -990,6 +1391,136 @@ impl SimpleAppManagerApp {
                         }
                     }
                 }
+                BgMessage::IconFetched { target, result } => match target {
+                    IconFetchTarget::LauncherEditor => {
+                        if let Some(ed) = &mut self.launcher_editor {
+                            ed.icon_fetching = false;
+                            match result {
+                                Ok(path) => {
+                                    self.icon_cache.invalidate(&path);
+                                    ed.custom_icon_str = path.to_string_lossy().into_owned();
+                                }
+                                Err(err) => self.set_toast(err, ToastLevel::Error),
+                            }
+                        }
+                    }
+                    IconFetchTarget::AddJs => {
+                        self.add_js_state.icon_fetching = false;
+                        match result {
+                            Ok(path) => {
+                                self.icon_cache.invalidate(&path);
+                                self.add_js_state.custom_icon = path.to_string_lossy().into_owned();
+                            }
+                            Err(err) => self.set_toast(err, ToastLevel::Error),
+                        }
+                    }
+                    IconFetchTarget::AddPip => {
+                        self.add_js_state.pip_icon_fetching = false;
+                        match result {
+                            Ok(path) => {
+                                self.icon_cache.invalidate(&path);
+                                self.add_js_state.pip_custom_icon =
+                                    path.to_string_lossy().into_owned();
+                            }
+                            Err(err) => self.set_toast(err, ToastLevel::Error),
+                        }
+                    }
+                    IconFetchTarget::AddAppImage => {
+                        self.add_appimage_state.icon_fetching = false;
+                        match result {
+                            Ok(path) => {
+                                self.icon_cache.invalidate(&path);
+                                self.add_appimage_state.custom_icon =
+                                    path.to_string_lossy().into_owned();
+                            }
+                            Err(err) => self.set_toast(err, ToastLevel::Error),
+                        }
+                    }
+                    IconFetchTarget::SequenceEditor => {
+                        if let Some(ed) = &mut self.terminal_tab_state.seq_editor {
+                            ed.icon_fetching = false;
+                            match result {
+                                Ok(path) => {
+                                    self.icon_cache.invalidate(&path);
+                                    ed.custom_icon = path.to_string_lossy().into_owned();
+                                }
+                                Err(err) => self.set_toast(err, ToastLevel::Error),
+                            }
+                        }
+                    }
+                    IconFetchTarget::SaveAppIcon {
+                        app_id,
+                        create_launcher,
+                    } => match result {
+                        Ok(path) => {
+                            self.icon_cache.invalidate(&path);
+                            let mut err_toast: Option<String> = None;
+                            if let Some(app) = self.apps.iter_mut().find(|a| a.id == app_id) {
+                                app.icon_path = Some(path.clone());
+                                if create_launcher || app.has_active_launcher() {
+                                    let enriched = build_enriched_path();
+                                    let cats = app
+                                        .launcher
+                                        .as_ref()
+                                        .map(|l| l.categories.clone())
+                                        .filter(|c| !c.is_empty())
+                                        .unwrap_or_else(|| vec!["Utility".to_string()]);
+                                    let terminal =
+                                        app.launcher.as_ref().is_some_and(|l| l.terminal);
+                                    if let Err(e) = create_or_update_launcher(
+                                        app,
+                                        &self.launcher_paths,
+                                        &enriched,
+                                        cats,
+                                        terminal,
+                                        Some(path.as_path()),
+                                    ) {
+                                        err_toast = Some(e);
+                                    }
+                                    if let Some(new_icon) = &app.icon_path {
+                                        self.icon_cache.invalidate(new_icon);
+                                    }
+                                }
+                            }
+                            if let Some(e) = err_toast {
+                                self.set_toast(e, ToastLevel::Error);
+                            }
+                            self.save_all_state();
+                        }
+                        Err(err) => self.set_toast(err, ToastLevel::Error),
+                    },
+                    IconFetchTarget::SaveSequenceIcon { seq_id } => match result {
+                        Ok(path) => {
+                            self.icon_cache.invalidate(&path);
+                            let apps_snapshot = self.apps.clone();
+                            let paths = self.launcher_paths.clone();
+                            let mut err_toast: Option<String> = None;
+                            if let Some(seq) = self.sequences.iter_mut().find(|s| s.id == seq_id) {
+                                seq.icon_path = Some(path.clone());
+                                if seq.has_active_launcher() {
+                                    let enriched = build_enriched_path();
+                                    if let Err(e) = create_or_update_sequence_launcher(
+                                        seq,
+                                        &apps_snapshot,
+                                        &paths,
+                                        &enriched,
+                                        Some(path.as_path()),
+                                    ) {
+                                        err_toast = Some(e);
+                                    }
+                                    if let Some(new_icon) = &seq.icon_path {
+                                        self.icon_cache.invalidate(new_icon);
+                                    }
+                                }
+                            }
+                            if let Some(e) = err_toast {
+                                self.set_toast(e, ToastLevel::Error);
+                            }
+                            self.save_all_state();
+                        }
+                        Err(err) => self.set_toast(err, ToastLevel::Error),
+                    },
+                },
                 BgMessage::SelfUpdateChecked(result) => {
                     self.self_update_checking = false;
                     if let Ok(info) = result {
@@ -999,6 +1530,7 @@ impl SimpleAppManagerApp {
                         }
                         self.self_update_info = Some(info);
                     }
+                    trim_process_heap();
                 }
                 BgMessage::SelfUpdateProgress { bytes, total } => {
                     self.self_update_bytes = bytes;
@@ -1064,9 +1596,33 @@ impl SimpleAppManagerApp {
         }
     }
 
+    fn auto_open_pending_browsers(&mut self) {
+        let now = Instant::now();
+        self.pending_browser_open
+            .retain(|_, t| now.duration_since(*t) <= Duration::from_secs(25));
+        let mut opened_ids = Vec::new();
+        for app_id in self.pending_browser_open.keys() {
+            if let Some(st) = self.running_states.get(app_id) {
+                if let Some(url) = &st.primary_url {
+                    let _ = open_url_in_browser(url);
+                    opened_ids.push(app_id.clone());
+                }
+            }
+        }
+        for id in opened_ids {
+            self.pending_browser_open.remove(&id);
+        }
+    }
+
     fn on_window_hidden_to_tray(&mut self) {
         self.window_visible = false;
-        self.window_visible_flag.store(false, Ordering::Relaxed);
+        {
+            let (lock, cvar) = &*self.poller_wake;
+            if let Ok(mut guard) = lock.lock() {
+                guard.visible = false;
+                cvar.notify_all();
+            }
+        }
         self.icon_cache.clear();
         if self.terminal_tab_state.seq_editor.is_none() {
             self.system_desktop_apps = None;
@@ -1076,12 +1632,20 @@ impl SimpleAppManagerApp {
                 guard.clear_cached_system();
             }
         }
+        trim_process_heap();
     }
 
     fn on_window_shown(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
-        self.window_visible_flag.store(true, Ordering::Relaxed);
-        self.bump_fast_poll();
+        {
+            let (lock, cvar) = &*self.poller_wake;
+            if let Ok(mut guard) = lock.lock() {
+                guard.visible = true;
+                guard.fast_until = Some(Instant::now() + Duration::from_secs(15));
+                guard.wake_now = true;
+                cvar.notify_all();
+            }
+        }
         self.trigger_immediate_process_refresh(ctx);
     }
 
@@ -1102,8 +1666,10 @@ impl SimpleAppManagerApp {
         self.quick_list_state.search.clear();
         self.quick_list_state.focus_search = true;
         self.on_window_shown(ctx);
+        let zoom = ctx.zoom_factor().max(1.0);
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-            380.0, 440.0,
+            380.0 / zoom,
+            440.0 / zoom,
         )));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(460.0, 580.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1113,12 +1679,15 @@ impl SimpleAppManagerApp {
 
     fn exit_quick_list_to_full(&mut self, ctx: &egui::Context) {
         self.quick_list_mode = false;
+        let zoom = ctx.zoom_factor().max(1.0);
+        let min_w = 720.0 / zoom;
+        let min_h = 500.0 / zoom;
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-            720.0, 500.0,
+            min_w, min_h,
         )));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-            self.saved_full_window_size.x.max(720.0),
-            self.saved_full_window_size.y.max(500.0),
+            self.saved_full_window_size.x.max(min_w),
+            self.saved_full_window_size.y.max(min_h),
         )));
         self.on_window_shown(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1127,6 +1696,12 @@ impl SimpleAppManagerApp {
     }
 
     fn hide_window_to_tray(&mut self, ctx: &egui::Context) {
+        if self.is_daemon_child {
+            self.save_all_state();
+            self.quitting_for_real = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if self.window_visible && !self.quick_list_mode {
             if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
                 self.saved_full_window_size = rect.size();
@@ -1139,7 +1714,11 @@ impl SimpleAppManagerApp {
     }
 
     fn drain_tray_events(&mut self, ctx: &egui::Context) {
-        let events: Vec<TrayEvent> = self.tray_rx.try_iter().collect();
+        let events: Vec<TrayEvent> = self
+            .tray_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
         for ev in events {
             match ev {
                 TrayEvent::ShowWindow => {
@@ -1174,11 +1753,71 @@ impl SimpleAppManagerApp {
                     self.stop_app_by_id(&id, false, ctx);
                 }
                 TrayEvent::Quit => {
-                    self.quitting_for_real = true;
-                    if let Some(tray) = &mut self.tray {
-                        tray.shutdown();
+                    self.quit_app(ctx);
+                }
+            }
+        }
+    }
+
+    fn drain_daemon_events(&mut self, ctx: &egui::Context) {
+        let events: Vec<DaemonEvent> = self
+            .daemon_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for ev in events {
+            match ev {
+                DaemonEvent::RunningSnapshot(snapshot) => {
+                    self.running_states = snapshot;
+                    self.auto_open_pending_browsers();
+                }
+                DaemonEvent::SequenceProgress {
+                    seq_id,
+                    step_idx,
+                    total,
+                    label,
+                } => {
+                    self.running_sequences.insert(
+                        seq_id,
+                        seq_step_progress_text(self.lang, step_idx, total, &label),
+                    );
+                }
+                DaemonEvent::SequenceFinished {
+                    seq_id,
+                    name,
+                    result,
+                } => {
+                    self.running_sequences.remove(&seq_id);
+                    match result {
+                        Ok(()) => {
+                            self.set_toast(seq_completed_toast(self.lang, &name), ToastLevel::Info);
+                        }
+                        Err(err) => {
+                            self.set_toast(err, ToastLevel::Error);
+                        }
                     }
+                }
+                DaemonEvent::SwitchMode(mode) => match mode {
+                    UiWindowMode::Quick => self.enter_quick_list(ctx),
+                    UiWindowMode::Full => self.exit_quick_list_to_full(ctx),
+                },
+                DaemonEvent::HideAndExit => {
+                    self.save_all_state();
+                    self.quitting_for_real = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                DaemonEvent::TriggerRescan => {
+                    self.start_background_scan(ctx);
+                }
+                DaemonEvent::Toast { text, is_error } => {
+                    self.set_toast(
+                        text,
+                        if is_error {
+                            ToastLevel::Error
+                        } else {
+                            ToastLevel::Info
+                        },
+                    );
                 }
             }
         }
@@ -1187,6 +1826,17 @@ impl SimpleAppManagerApp {
     fn handle_window_close_request(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if !close_requested || self.quitting_for_real {
+            return;
+        }
+        if self.is_daemon_child {
+            self.save_all_state();
+            if self.config.close_to_tray || self.quick_list_mode || !self.pefl_approved {
+                // Closing the GUI subprocess drops RAM to headless daemon while keeping tray alive.
+                self.quitting_for_real = true;
+            } else if let Some(client) = &self.daemon_client {
+                let _ = client.send(&DaemonRequest::QuitDaemon);
+                self.quitting_for_real = true;
+            }
             return;
         }
         if (self.config.close_to_tray || self.quick_list_mode)
@@ -1200,7 +1850,7 @@ impl SimpleAppManagerApp {
         }
     }
 
-    fn apply_launcher_editor_save(&mut self) {
+    fn apply_launcher_editor_save(&mut self, ctx: &egui::Context) {
         let Some(editor) = self.launcher_editor.take() else {
             return;
         };
@@ -1211,15 +1861,17 @@ impl SimpleAppManagerApp {
                     if is_path_in_downloads_dir(path)
                         && !is_path_inside_any_dir(path, std::slice::from_ref(&apps_dir))
                     {
-                        let target_path = path
+                        let fallback = path
                             .file_name()
-                            .map(|f| apps_dir.join(f))
-                            .unwrap_or_else(|| apps_dir.join("app.AppImage"));
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("app.AppImage");
                         let app_name = if editor.name.trim().is_empty() {
                             app.name.clone()
                         } else {
                             editor.name.trim().to_string()
                         };
+                        let canonical = canonical_appimage_filename(&app_name, fallback);
+                        let target_path = apps_dir.join(canonical);
                         self.move_appimage_prompt = Some(MoveAppImagePromptState {
                             app_name,
                             current_path: path.clone(),
@@ -1232,13 +1884,14 @@ impl SimpleAppManagerApp {
                 }
             }
         }
-        self.finalize_launcher_editor_save(editor, None);
+        self.finalize_launcher_editor_save(editor, None, ctx);
     }
 
     fn finalize_launcher_editor_save(
         &mut self,
         editor: LauncherEditorState,
         move_to_dir: Option<&std::path::Path>,
+        ctx: &egui::Context,
     ) {
         let Some(idx) = self.apps.iter().position(|a| a.id == editor.app_id) else {
             return;
@@ -1249,6 +1902,9 @@ impl SimpleAppManagerApp {
             app.name = editor.name.trim().to_string();
         }
         app.description = editor.description.trim().to_string();
+        app.clean_library_env = Some(editor.clean_library_env);
+        app.custom_env_vars = editor.parsed_custom_env_vars();
+        app.linux_png_icon_fallback = editor.linux_png_icon_fallback;
 
         let mut moved_to: Option<PathBuf> = None;
         if let Some(dest_dir) = move_to_dir {
@@ -1260,7 +1916,7 @@ impl SimpleAppManagerApp {
                             old_path.canonicalize().ok().is_some_and(|co| cs == co)
                         })
                 });
-                match move_appimage_to_dir(&old_path, dest_dir) {
+                match move_appimage_to_dir_named(&old_path, dest_dir, &app.name) {
                     Ok(new_path) => {
                         *path = new_path.clone();
                         let old_default_desc = format!("AppImage ({})", old_path.display());
@@ -1278,12 +1934,40 @@ impl SimpleAppManagerApp {
                     }
                 }
             }
+        } else if let AppKind::AppImage { path, .. } = &app.kind {
+            let old_path = path.clone();
+            let is_self_appimage = self.self_appimage_path.as_ref().is_some_and(|sp| {
+                sp == &old_path
+                    || sp
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|cs| old_path.canonicalize().ok().is_some_and(|co| cs == co))
+            });
+            match rename_managed_appimage_if_needed(&mut app, &dedicated_applications_dir()) {
+                Ok(true) => {
+                    if let AppKind::AppImage { path: new_path, .. } = &app.kind {
+                        let old_default_desc = format!("AppImage ({})", old_path.display());
+                        if app.description.is_empty() || app.description == old_default_desc {
+                            app.description = format!("AppImage ({})", new_path.display());
+                        }
+                        if is_self_appimage {
+                            self.self_appimage_path = Some(new_path.clone());
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.set_toast(err, ToastLevel::Error);
+                }
+            }
         }
 
         app.custom_port = editor.custom_port_str.trim().parse::<u16>().ok();
         app.custom_url = Some(editor.custom_url_str.trim().to_string()).filter(|s| !s.is_empty());
-        app.update.update_url =
-            Some(editor.update_url_str.trim().to_string()).filter(|s| !s.is_empty());
+        if matches!(app.kind, AppKind::AppImage { .. }) {
+            app.update.update_url =
+                Some(editor.update_url_str.trim().to_string()).filter(|s| !s.is_empty());
+        }
 
         let extra_args = editor.parsed_extra_args();
         let working_dir = Some(PathBuf::from(editor.working_dir_str.trim()))
@@ -1300,6 +1984,16 @@ impl SimpleAppManagerApp {
                 *ea = extra_args;
                 *wd = working_dir;
                 *vs = version_spec;
+            }
+            AppKind::PipApp {
+                extra_args: ea,
+                working_dir: wd,
+                run_in_terminal: rt,
+                ..
+            } => {
+                *ea = extra_args;
+                *wd = working_dir;
+                *rt = editor.terminal;
             }
             AppKind::AppImage {
                 extra_args: ea,
@@ -1321,20 +2015,31 @@ impl SimpleAppManagerApp {
             }
         }
 
-        let custom_icon =
-            Some(PathBuf::from(editor.custom_icon_str.trim())).filter(|p| p.is_file());
+        let icon_trim = editor.custom_icon_str.trim();
+        let pending_icon_url = if is_http_url(icon_trim) {
+            Some(icon_trim.to_string())
+        } else {
+            None
+        };
+        let custom_icon = if pending_icon_url.is_none() {
+            Some(PathBuf::from(icon_trim)).filter(|p| p.is_file())
+        } else {
+            None
+        };
         if let Some(prev) = &app.icon_path {
             self.icon_cache.invalidate(prev);
         }
         if let Some(prev_launcher_icon) = app.launcher.as_ref().and_then(|l| l.icon_path.as_ref()) {
             self.icon_cache.invalidate(prev_launcher_icon);
         }
-        if custom_icon.is_none() && editor.custom_icon_str.trim().is_empty() {
+        if custom_icon.is_none() && icon_trim.is_empty() {
             app.icon_path = None;
         }
 
         let enriched = build_enriched_path();
         let cats = editor.parsed_categories();
+        let app_id = app.id.clone();
+        let app_slug = app.slug();
         match create_or_update_launcher(
             &mut app,
             &self.launcher_paths,
@@ -1361,6 +2066,18 @@ impl SimpleAppManagerApp {
                 self.set_toast(err, ToastLevel::Error);
             }
         }
+
+        if let Some(icon_url) = pending_icon_url {
+            self.start_icon_fetch(
+                icon_url,
+                app_slug,
+                IconFetchTarget::SaveAppIcon {
+                    app_id,
+                    create_launcher: true,
+                },
+                ctx,
+            );
+        }
     }
 
     fn finalize_register_local_appimage(
@@ -1368,6 +2085,8 @@ impl SimpleAppManagerApp {
         mut app: ManagedApp,
         create_now: bool,
         move_to_dir: Option<&std::path::Path>,
+        custom_icon_url: Option<String>,
+        ctx: &egui::Context,
     ) {
         let mut moved_to: Option<PathBuf> = None;
         if let Some(dest_dir) = move_to_dir {
@@ -1379,7 +2098,7 @@ impl SimpleAppManagerApp {
                             old_path.canonicalize().ok().is_some_and(|co| cs == co)
                         })
                 });
-                match move_appimage_to_dir(&old_path, dest_dir) {
+                match move_appimage_to_dir_named(&old_path, dest_dir, &app.name) {
                     Ok(new_path) => {
                         *path = new_path.clone();
                         let old_default_desc = format!("AppImage ({})", old_path.display());
@@ -1400,7 +2119,7 @@ impl SimpleAppManagerApp {
         }
 
         let custom_icon = app.icon_path.clone();
-        if create_now {
+        if create_now && custom_icon_url.is_none() {
             let enriched = build_enriched_path();
             if let Err(e) = create_or_update_launcher(
                 &mut app,
@@ -1423,10 +2142,25 @@ impl SimpleAppManagerApp {
             self.icon_cache.invalidate(p);
         }
 
+        let app_id = app.id.clone();
+        let app_slug = app.slug();
         let name = app.name.clone();
         self.apps.retain(|a| a.id != app.id);
         self.apps.push(app);
         self.save_all_state();
+
+        if let Some(icon_url) = custom_icon_url {
+            self.start_icon_fetch(
+                icon_url,
+                app_slug,
+                IconFetchTarget::SaveAppIcon {
+                    app_id,
+                    create_launcher: create_now,
+                },
+                ctx,
+            );
+        }
+
         self.add_appimage_state.local_path.clear();
         self.add_appimage_state.name.clear();
         self.add_appimage_state.update_url.clear();
@@ -1476,6 +2210,10 @@ impl SimpleAppManagerApp {
             .filter(|a| a.has_active_launcher())
             .count();
         let without_launcher_count = total_count.saturating_sub(with_launcher_count);
+        let pip_count = dashboard_apps
+            .iter()
+            .filter(|a| a.kind.is_pip_app())
+            .count();
         let running_count = dashboard_apps
             .iter()
             .filter(|a| self.running_states.contains_key(&a.id))
@@ -1489,13 +2227,26 @@ impl SimpleAppManagerApp {
             );
             ui.separator();
 
-            for (filter_val, count) in [
-                (AppFilter::All, total_count),
-                (AppFilter::WithLauncher, with_launcher_count),
-                (AppFilter::WithoutLauncher, without_launcher_count),
-                (AppFilter::Running, running_count),
+            for (filter_val, key, count) in [
+                (DashboardFilter::All, TextKey::FilterAll, total_count),
+                (
+                    DashboardFilter::WithLauncher,
+                    TextKey::FilterWithLauncher,
+                    with_launcher_count,
+                ),
+                (
+                    DashboardFilter::WithoutLauncher,
+                    TextKey::FilterWithoutLauncher,
+                    without_launcher_count,
+                ),
+                (DashboardFilter::Pip, TextKey::FilterPip, pip_count),
+                (
+                    DashboardFilter::Running,
+                    TextKey::FilterRunning,
+                    running_count,
+                ),
             ] {
-                let label = filter_label_with_count(lang, filter_val, count);
+                let label = format!("{} ({count})", t(lang, key));
                 if ui
                     .selectable_label(self.filter == filter_val, label)
                     .clicked()
@@ -1525,7 +2276,7 @@ impl SimpleAppManagerApp {
                         ui.label(t(lang, TextKey::EmptyAppsHint));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if ui.button(t(lang, TextKey::TabAddJs)).clicked() {
+                            if ui.button(t(lang, TextKey::TabAddJsOrPip)).clicked() {
                                 self.active_tab = ActiveTab::AddJs;
                             }
                             if ui.button(t(lang, TextKey::TabAddAppImage)).clicked() {
@@ -1543,10 +2294,11 @@ impl SimpleAppManagerApp {
             .iter()
             .filter(|app| !app.kind.is_cli_command())
             .filter(|app| match self.filter {
-                AppFilter::All => true,
-                AppFilter::WithLauncher => app.has_active_launcher(),
-                AppFilter::WithoutLauncher => !app.has_active_launcher(),
-                AppFilter::Running => self.running_states.contains_key(&app.id),
+                DashboardFilter::All => true,
+                DashboardFilter::WithLauncher => app.has_active_launcher(),
+                DashboardFilter::WithoutLauncher => !app.has_active_launcher(),
+                DashboardFilter::Pip => app.kind.is_pip_app(),
+                DashboardFilter::Running => self.running_states.contains_key(&app.id),
             })
             .filter(|app| {
                 if query.is_empty() {
@@ -1554,6 +2306,18 @@ impl SimpleAppManagerApp {
                 }
                 let extra_str = match &app.kind {
                     AppKind::JsRunner { package, .. } => package.to_ascii_lowercase(),
+                    AppKind::PipApp {
+                        package,
+                        executable,
+                        installer,
+                        ..
+                    } => format!(
+                        "{} {} {}",
+                        installer.as_str(),
+                        package,
+                        executable.display()
+                    )
+                    .to_ascii_lowercase(),
                     AppKind::AppImage { path, .. } => path.to_string_lossy().to_ascii_lowercase(),
                     AppKind::CliCommand { command, .. } => command.to_ascii_lowercase(),
                 };
@@ -1672,24 +2436,28 @@ impl SimpleAppManagerApp {
                                             );
                                         }
 
-                                        let source_key = match app.discovered_source {
-                                            DiscoverySource::NpxCache => TextKey::BadgeSourceNpx,
-                                            DiscoverySource::GlobalPackage => {
-                                                TextKey::BadgeSourceGlobal
+                                        let source_label = match app.discovered_source {
+                                            DiscoverySource::NpxCache => {
+                                                t(lang, TextKey::BadgeSourceNpx)
                                             }
+                                            DiscoverySource::GlobalPackage => {
+                                                t(lang, TextKey::BadgeSourceGlobal)
+                                            }
+                                            DiscoverySource::PipPackage => match lang {
+                                                Language::En => "pip pkg",
+                                                Language::It => "pacchetto pip",
+                                            },
                                             DiscoverySource::AppImageFolder => {
-                                                TextKey::BadgeSourceFolder
+                                                t(lang, TextKey::BadgeSourceFolder)
                                             }
                                             DiscoverySource::SystemLauncher => {
-                                                TextKey::BadgeSourceLauncher
+                                                t(lang, TextKey::BadgeSourceLauncher)
                                             }
-                                            DiscoverySource::Manual => TextKey::BadgeSourceManual,
+                                            DiscoverySource::Manual => {
+                                                t(lang, TextKey::BadgeSourceManual)
+                                            }
                                         };
-                                        draw_pill(
-                                            ui,
-                                            t(lang, source_key),
-                                            Color32::from_rgb(75, 85, 99),
-                                        );
+                                        draw_pill(ui, source_label, Color32::from_rgb(75, 85, 99));
 
                                         if let Some(st) = running {
                                             draw_pill(
@@ -1731,6 +2499,19 @@ impl SimpleAppManagerApp {
                                                 "{} {}",
                                                 runner.executable_name(),
                                                 version_spec.format_package_arg(package)
+                                            )
+                                        }
+                                        AppKind::PipApp {
+                                            installer,
+                                            package,
+                                            executable,
+                                            ..
+                                        } => {
+                                            format!(
+                                                "{} {} ({})",
+                                                installer.as_str(),
+                                                package,
+                                                executable.display()
                                             )
                                         }
                                         AppKind::AppImage { path, .. } => {
@@ -1857,6 +2638,8 @@ impl eframe::App for SimpleAppManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_background_messages(ctx);
         self.drain_tray_events(ctx);
+        self.drain_daemon_events(ctx);
+        self.sync_zoom_from_ctx(ctx);
         self.handle_window_close_request(ctx);
 
         // Enforce PEFL Clause 3 foreground startup acceptance BEFORE exposing any app controls
@@ -1876,11 +2659,7 @@ impl eframe::App for SimpleAppManagerApp {
                     let _ = self.storage.save_config(&self.config);
                 }
                 PeflGateAction::Declined => {
-                    self.quitting_for_real = true;
-                    if let Some(tray) = &mut self.tray {
-                        tray.shutdown();
-                    }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.quit_app(ctx);
                 }
             }
             return;
@@ -1919,7 +2698,7 @@ impl eframe::App for SimpleAppManagerApp {
                 QuickListAction::StopSequence(seq_id) => self.stop_sequence_by_id(&seq_id, ctx),
                 QuickListAction::OpenFullWindow => self.exit_quick_list_to_full(ctx),
                 QuickListAction::HideToTray => {
-                    if self.tray.is_some() {
+                    if self.tray.is_some() || self.is_daemon_child {
                         self.hide_window_to_tray(ctx);
                     } else {
                         self.exit_quick_list_to_full(ctx);
@@ -1930,6 +2709,7 @@ impl eframe::App for SimpleAppManagerApp {
         }
 
         let lang = self.lang;
+        let has_tray = self.tray.is_some() || self.daemon_client.is_some();
 
         // Top Navigation Bar
         egui::TopBottomPanel::top("top_nav").show(ctx, |ui| {
@@ -1951,7 +2731,7 @@ impl eframe::App for SimpleAppManagerApp {
                 ui.selectable_value(
                     &mut self.active_tab,
                     ActiveTab::AddJs,
-                    t(lang, TextKey::TabAddJs),
+                    t(lang, TextKey::TabAddJsOrPip),
                 );
                 ui.selectable_value(
                     &mut self.active_tab,
@@ -1970,6 +2750,31 @@ impl eframe::App for SimpleAppManagerApp {
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let quit_btn = egui::Button::new(t(lang, TextKey::BtnQuitApp))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)));
+                    if ui
+                        .add(quit_btn)
+                        .on_hover_text(t(lang, TextKey::TooltipQuitApp))
+                        .clicked()
+                    {
+                        self.quit_app(ctx);
+                    }
+                    if has_tray {
+                        if ui
+                            .button(t(lang, TextKey::BtnMinimizeToTray))
+                            .on_hover_text(t(lang, TextKey::TooltipMinimizeToTray))
+                            .clicked()
+                        {
+                            self.hide_window_to_tray(ctx);
+                        }
+                    } else if ui
+                        .button(t(lang, TextKey::BtnMinimizeWindow))
+                        .on_hover_text(t(lang, TextKey::TooltipMinimizeWindow))
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    ui.separator();
                     if ui.button(t(lang, TextKey::QuickLangToggle)).clicked() {
                         self.toggle_language_quick();
                     }
@@ -1991,7 +2796,7 @@ impl eframe::App for SimpleAppManagerApp {
         // Main Workspace
         egui::CentralPanel::default().show(ctx, |ui| {
             // Optional fallback notice when System Tray service is missing
-            if self.tray.is_none() && self.active_tab == ActiveTab::Apps {
+            if !has_tray && self.active_tab == ActiveTab::Apps {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
@@ -2164,6 +2969,7 @@ impl eframe::App for SimpleAppManagerApp {
                 ActiveTab::TerminalAndSequences => {
                     match show_terminal_and_sequences_tab(
                         ui,
+                        ctx,
                         lang,
                         &self.apps,
                         &self.cli_statuses,
@@ -2172,6 +2978,7 @@ impl eframe::App for SimpleAppManagerApp {
                         &self.running_sequences,
                         self.system_desktop_apps.as_deref(),
                         self.desktop_apps_scanning,
+                        &mut self.icon_cache,
                         &mut self.terminal_tab_state,
                     ) {
                         TerminalTabAction::None => {}
@@ -2291,9 +3098,27 @@ impl eframe::App for SimpleAppManagerApp {
                                 });
                             }
                         }
-                        TerminalTabAction::SaveSequence(boxed_seq) => {
+                        TerminalTabAction::FetchSequenceIcon(url) => {
+                            let slug = self
+                                .terminal_tab_state
+                                .seq_editor
+                                .as_ref()
+                                .map(|ed| {
+                                    if ed.name.trim().is_empty() {
+                                        "seq-preview".to_string()
+                                    } else {
+                                        slugify(&ed.name)
+                                    }
+                                })
+                                .unwrap_or_else(|| "seq-preview".to_string());
+                            self.start_icon_fetch(url, slug, IconFetchTarget::SequenceEditor, ctx);
+                        }
+                        TerminalTabAction::SaveSequence {
+                            seq: boxed_seq,
+                            custom_icon_url,
+                        } => {
                             let mut seq = *boxed_seq;
-                            if seq.has_active_launcher() {
+                            if seq.has_active_launcher() && custom_icon_url.is_none() {
                                 let enriched = build_enriched_path();
                                 let icon = seq.icon_path.clone();
                                 if let Err(e) = create_or_update_sequence_launcher(
@@ -2306,6 +3131,8 @@ impl eframe::App for SimpleAppManagerApp {
                                     self.set_toast(e, ToastLevel::Error);
                                 }
                             }
+                            let seq_id = seq.id.clone();
+                            let seq_slug = seq.slug();
                             let name = seq.name.clone();
                             if let Some(existing) =
                                 self.sequences.iter_mut().find(|s| s.id == seq.id)
@@ -2315,6 +3142,14 @@ impl eframe::App for SimpleAppManagerApp {
                                 self.sequences.push(seq);
                             }
                             self.save_all_state();
+                            if let Some(icon_url) = custom_icon_url {
+                                self.start_icon_fetch(
+                                    icon_url,
+                                    seq_slug,
+                                    IconFetchTarget::SaveSequenceIcon { seq_id },
+                                    ctx,
+                                );
+                            }
                             self.set_toast(app_added_toast(lang, &name), ToastLevel::Info);
                         }
                         TerminalTabAction::RemoveSequence(id) => {
@@ -2391,26 +3226,68 @@ impl eframe::App for SimpleAppManagerApp {
                     }
                 }
                 ActiveTab::AddJs => {
+                    let detected_pip: Vec<&ManagedApp> =
+                        self.apps.iter().filter(|a| a.kind.is_pip_app()).collect();
                     match show_add_js_view(
                         ui,
                         ctx,
                         lang,
                         &mut self.add_js_state,
                         &self.runners,
+                        &detected_pip,
                         &mut self.icon_cache,
                     ) {
                         AddJsAction::None => {}
-                        AddJsAction::Create(boxed_app, create_now) => {
+                        AddJsAction::FetchIcon { url, is_pip } => {
+                            let raw_name = if is_pip {
+                                if !self.add_js_state.pip_name.trim().is_empty() {
+                                    &self.add_js_state.pip_name
+                                } else {
+                                    &self.add_js_state.pip_package
+                                }
+                            } else if !self.add_js_state.name.trim().is_empty() {
+                                &self.add_js_state.name
+                            } else {
+                                &self.add_js_state.package
+                            };
+                            let slug = if raw_name.trim().is_empty() {
+                                if is_pip {
+                                    "pip-preview".to_string()
+                                } else {
+                                    "js-preview".to_string()
+                                }
+                            } else {
+                                slugify(raw_name)
+                            };
+                            let target = if is_pip {
+                                IconFetchTarget::AddPip
+                            } else {
+                                IconFetchTarget::AddJs
+                            };
+                            self.start_icon_fetch(url, slug, target, ctx);
+                        }
+                        AddJsAction::Create {
+                            app: boxed_app,
+                            create_launcher,
+                            custom_icon_url,
+                        } => {
                             let mut app = *boxed_app;
                             let custom_icon = app.icon_path.clone();
-                            if create_now {
+                            let terminal = matches!(
+                                app.kind,
+                                AppKind::PipApp {
+                                    run_in_terminal: true,
+                                    ..
+                                }
+                            );
+                            if create_launcher && custom_icon_url.is_none() {
                                 let enriched = build_enriched_path();
                                 if let Err(e) = create_or_update_launcher(
                                     &mut app,
                                     &self.launcher_paths,
                                     &enriched,
                                     vec!["Utility".to_string()],
-                                    false,
+                                    terminal,
                                     custom_icon.as_deref(),
                                 ) {
                                     self.set_toast(e, ToastLevel::Error);
@@ -2429,10 +3306,23 @@ impl eframe::App for SimpleAppManagerApp {
                             if let Some(p) = &app.icon_path {
                                 self.icon_cache.invalidate(p);
                             }
+                            let app_id = app.id.clone();
+                            let app_slug = app.slug();
                             let name = app.name.clone();
                             self.apps.retain(|a| a.id != app.id);
                             self.apps.push(app);
                             self.save_all_state();
+                            if let Some(icon_url) = custom_icon_url {
+                                self.start_icon_fetch(
+                                    icon_url,
+                                    app_slug,
+                                    IconFetchTarget::SaveAppIcon {
+                                        app_id,
+                                        create_launcher,
+                                    },
+                                    ctx,
+                                );
+                            }
                             self.add_js_state = AddJsAppState::default();
                             self.active_tab = ActiveTab::Apps;
                             self.set_toast(app_added_toast(lang, &name), ToastLevel::Info);
@@ -2448,9 +3338,21 @@ impl eframe::App for SimpleAppManagerApp {
                         &mut self.icon_cache,
                     ) {
                         AddAppImageAction::None => {}
-                        AddAppImageAction::RegisterLocal(boxed_app, create_now) => {
+                        AddAppImageAction::FetchIcon(url) => {
+                            let slug = if self.add_appimage_state.name.trim().is_empty() {
+                                "appimage-preview".to_string()
+                            } else {
+                                slugify(&self.add_appimage_state.name)
+                            };
+                            self.start_icon_fetch(url, slug, IconFetchTarget::AddAppImage, ctx);
+                        }
+                        AddAppImageAction::RegisterLocal {
+                            app: boxed_app,
+                            create_launcher,
+                            custom_icon_url,
+                        } => {
                             let mut prompt_state: Option<MoveAppImagePromptState> = None;
-                            if create_now {
+                            if create_launcher && custom_icon_url.is_none() {
                                 if let AppKind::AppImage { path, .. } = &boxed_app.kind {
                                     let apps_dir = dedicated_applications_dir();
                                     if is_path_in_downloads_dir(path)
@@ -2459,10 +3361,13 @@ impl eframe::App for SimpleAppManagerApp {
                                             std::slice::from_ref(&apps_dir),
                                         )
                                     {
-                                        let target_path = path
+                                        let fallback = path
                                             .file_name()
-                                            .map(|f| apps_dir.join(f))
-                                            .unwrap_or_else(|| apps_dir.join("app.AppImage"));
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("app.AppImage");
+                                        let canonical =
+                                            canonical_appimage_filename(&boxed_app.name, fallback);
+                                        let target_path = apps_dir.join(canonical);
                                         prompt_state = Some(MoveAppImagePromptState {
                                             app_name: boxed_app.name.clone(),
                                             current_path: path.clone(),
@@ -2478,7 +3383,13 @@ impl eframe::App for SimpleAppManagerApp {
                             if let Some(prompt) = prompt_state {
                                 self.move_appimage_prompt = Some(prompt);
                             } else {
-                                self.finalize_register_local_appimage(*boxed_app, create_now, None);
+                                self.finalize_register_local_appimage(
+                                    *boxed_app,
+                                    create_launcher,
+                                    None,
+                                    custom_icon_url,
+                                    ctx,
+                                );
                             }
                         }
                         AddAppImageAction::StartDownload {
@@ -2487,6 +3398,8 @@ impl eframe::App for SimpleAppManagerApp {
                             display_name,
                             save_update_url,
                             custom_icon,
+                            custom_icon_url,
+                            linux_png_icon_fallback,
                             create_launcher,
                         } => {
                             self.start_appimage_download(
@@ -2495,6 +3408,8 @@ impl eframe::App for SimpleAppManagerApp {
                                 display_name,
                                 save_update_url,
                                 custom_icon,
+                                custom_icon_url,
+                                linux_png_icon_fallback,
                                 create_launcher,
                                 ctx,
                             );
@@ -2518,7 +3433,7 @@ impl eframe::App for SimpleAppManagerApp {
                         lang,
                         &mut self.config,
                         &self.runners,
-                        self.tray.is_some(),
+                        has_tray,
                         self.tray_fallback_reason.as_deref(),
                         &mut self.settings_state,
                         &self_update_status,
@@ -2530,10 +3445,19 @@ impl eframe::App for SimpleAppManagerApp {
                             self.pefl_gate.view_language = self.lang;
                             self.apply_theme(ctx);
                             let _ = self.storage.save_config(&self.config);
+                            if let Some(client) = &self.daemon_client {
+                                let _ = client.send(&DaemonRequest::ReloadState);
+                            }
                             self.sync_tray();
+                        }
+                        SettingsAction::SetUiScale(pct) => {
+                            self.apply_ui_scale(ctx, pct);
                         }
                         SettingsAction::ChangedAndRescan => {
                             let _ = self.storage.save_config(&self.config);
+                            if let Some(client) = &self.daemon_client {
+                                let _ = client.send(&DaemonRequest::ReloadState);
+                            }
                             self.start_background_scan(ctx);
                         }
                         SettingsAction::RefreshRunners => {
@@ -2567,8 +3491,16 @@ impl eframe::App for SimpleAppManagerApp {
         if let Some(editor) = &mut self.launcher_editor {
             match show_launcher_editor_modal(ctx, lang, editor, &mut self.icon_cache) {
                 LauncherEditorAction::None => {}
-                LauncherEditorAction::Save => self.apply_launcher_editor_save(),
+                LauncherEditorAction::Save => self.apply_launcher_editor_save(ctx),
                 LauncherEditorAction::RemoveLauncher => self.apply_launcher_editor_remove(),
+                LauncherEditorAction::FetchIcon(url) => {
+                    let slug = if editor.name.trim().is_empty() {
+                        slugify(&editor.app_id)
+                    } else {
+                        slugify(&editor.name)
+                    };
+                    self.start_icon_fetch(url, slug, IconFetchTarget::LauncherEditor, ctx);
+                }
                 LauncherEditorAction::Cancel => {
                     self.launcher_editor = None;
                 }
@@ -2585,19 +3517,25 @@ impl eframe::App for SimpleAppManagerApp {
                     let target_dir = prompt.target_dir;
                     match prompt.pending {
                         PendingLauncherCreation::FromEditor(editor) => {
-                            self.finalize_launcher_editor_save(*editor, Some(&target_dir));
+                            self.finalize_launcher_editor_save(*editor, Some(&target_dir), ctx);
                         }
                         PendingLauncherCreation::FromRegisterLocal(app) => {
-                            self.finalize_register_local_appimage(*app, true, Some(&target_dir));
+                            self.finalize_register_local_appimage(
+                                *app,
+                                true,
+                                Some(&target_dir),
+                                None,
+                                ctx,
+                            );
                         }
                     }
                 }
                 MoveAppImageAction::KeepInDownloadsAndCreate => match prompt.pending {
                     PendingLauncherCreation::FromEditor(editor) => {
-                        self.finalize_launcher_editor_save(*editor, None);
+                        self.finalize_launcher_editor_save(*editor, None, ctx);
                     }
                     PendingLauncherCreation::FromRegisterLocal(app) => {
-                        self.finalize_register_local_appimage(*app, true, None);
+                        self.finalize_register_local_appimage(*app, true, None, None, ctx);
                     }
                 },
                 MoveAppImageAction::Cancel => {

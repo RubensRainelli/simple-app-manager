@@ -33,8 +33,8 @@ use crate::launcher::{
 };
 use crate::models::{
     slugify, strip_explicit_version, AppConfig, AppKind, CliCheckStatus, DiscoverySource,
-    JsRunnerKind, LauncherInfo, ManagedApp, RunnerStatus, SystemDesktopApp, UpdateConfig,
-    VersionSpec,
+    JsRunnerKind, LauncherInfo, ManagedApp, PipInstallerKind, RunnerStatus, SystemDesktopApp,
+    UpdateConfig, VersionSpec,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +278,76 @@ pub fn collect_version_manager_bin_dirs() -> Vec<(PathBuf, String)> {
             let p = PathBuf::from(sys_bin);
             if p.is_dir() {
                 dirs.push((p, "system".to_string()));
+            }
+        }
+    }
+
+    // Python / pyenv / pipx script directories
+    if let Some(pipx_bin) = env::var_os("PIPX_BIN_DIR") {
+        let p = PathBuf::from(pipx_bin);
+        if p.is_dir() {
+            dirs.push((p, "pipx".to_string()));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut pyenv_roots = Vec::new();
+        if let Some(py_env) = env::var_os("PYENV_ROOT") {
+            pyenv_roots.push(PathBuf::from(py_env));
+        }
+        if let Some(h) = &home {
+            pyenv_roots.push(h.join(".pyenv"));
+        }
+        for root in pyenv_roots {
+            let shims = root.join("shims");
+            if shims.is_dir() {
+                dirs.push((shims, "pyenv".to_string()));
+            }
+            for ver_dir in sorted_child_dirs_desc(&root.join("versions")) {
+                let bin = ver_dir.join("bin");
+                if bin.is_dir() {
+                    dirs.push((bin, "pyenv".to_string()));
+                }
+            }
+        }
+
+        let opt_pipx_bin = PathBuf::from("/opt/pipx/bin");
+        if opt_pipx_bin.is_dir() {
+            dirs.push((opt_pipx_bin, "pipx".to_string()));
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(h) = &home {
+            for ver_dir in sorted_child_dirs_desc(&h.join("Library/Python")) {
+                let bin = ver_dir.join("bin");
+                if bin.is_dir() {
+                    dirs.push((bin, "python-user".to_string()));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = env::var_os("APPDATA").map(PathBuf::from) {
+            let py_root = appdata.join("Python");
+            for ver_dir in sorted_child_dirs_desc(&py_root) {
+                let scripts = ver_dir.join("Scripts");
+                if scripts.is_dir() {
+                    dirs.push((scripts, "python-user".to_string()));
+                }
+            }
+        }
+        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let progs_py = local.join("Programs").join("Python");
+            for ver_dir in sorted_child_dirs_desc(&progs_py) {
+                let scripts = ver_dir.join("Scripts");
+                if scripts.is_dir() {
+                    dirs.push((scripts, "python".to_string()));
+                }
+            }
+            let pipx_bin = local.join("pipx").join("bin");
+            if pipx_bin.is_dir() {
+                dirs.push((pipx_bin, "pipx".to_string()));
             }
         }
     }
@@ -540,13 +610,10 @@ fn run_help_probe_once(exe: &Path, args: &[&str], enriched_path: &str) -> Option
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .env("PATH", enriched_path)
-        .env_remove("APPIMAGE")
-        .env_remove("APPDIR")
-        .env_remove("OWD")
-        .env_remove("ARGV0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::process_manager::apply_clean_env_to_command(&mut cmd, true, &[]);
 
     #[cfg(target_os = "windows")]
     {
@@ -917,6 +984,9 @@ pub fn scan_npx_cache_dir(npx_dir: &Path) -> Vec<ManagedApp> {
                 custom_port: None,
                 custom_url: None,
                 notes: String::new(),
+                clean_library_env: None,
+                custom_env_vars: Vec::new(),
+                linux_png_icon_fallback: false,
             });
         }
     }
@@ -993,7 +1063,728 @@ fn read_global_pkg_dir(pkg_dir: &Path, runner: JsRunnerKind) -> Option<ManagedAp
         custom_port: None,
         custom_url: None,
         notes: String::new(),
+        clean_library_env: None,
+        custom_env_vars: Vec::new(),
+        linux_png_icon_fallback: false,
     })
+}
+
+/// Packaging/installer internals filtered out from Python app discovery.
+const INTERNAL_PIP_SCRIPTS: &[&str] = &[
+    "pip",
+    "pip3",
+    "wheel",
+    "setuptools",
+    "pkg-resources",
+    "virtualenv",
+    "pipx",
+    "uv",
+    "uvx",
+    "easy_install",
+    "normalizer",
+    "chardetect",
+];
+
+fn normalize_pep503_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch == '-' || ch == '_' || ch == '.' {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn is_internal_pip_script(script_name: &str) -> bool {
+    let lower = script_name.trim().to_ascii_lowercase();
+    let base = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(lower.as_str());
+    INTERNAL_PIP_SCRIPTS.contains(&base)
+        || base.starts_with("pip3.")
+        || base.starts_with("pip2.")
+        || base.starts_with("easy_install-")
+}
+
+/// Parses RFC 822 header fields (`Name`, `Version`, `Summary`) from a `.dist-info/METADATA` file.
+fn parse_dist_info_metadata(content: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut name = None;
+    let mut version = None;
+    let mut summary = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        // Blank line terminates metadata headers before the long description body
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match k.trim().to_ascii_lowercase().as_str() {
+            "name" if name.is_none() => name = Some(val.to_string()),
+            "version" if version.is_none() => version = Some(val.to_string()),
+            "summary" if summary.is_none() => summary = Some(val.to_string()),
+            _ => {}
+        }
+    }
+
+    (name, version, summary)
+}
+
+/// Parses `[gui_scripts]` and `[console_scripts]` entries from a `.dist-info/entry_points.txt` file.
+fn parse_entry_points_txt(content: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut current_is_gui: Option<bool> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            current_is_gui = match section.as_str() {
+                "gui_scripts" => Some(true),
+                "console_scripts" => Some(false),
+                _ => None,
+            };
+            continue;
+        }
+        if let Some(is_gui) = current_is_gui {
+            if let Some((name_raw, _target)) = line.split_once('=') {
+                let script_name = name_raw.trim();
+                if !script_name.is_empty() {
+                    out.push((script_name.to_string(), is_gui));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn find_pip_executable_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        format!("{name}.bat"),
+        name.to_string(),
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let candidates = [name.to_string()];
+
+    for cand in candidates {
+        let p = dir.join(&cand);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn is_site_or_dist_packages_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "site-packages" || n == "dist-packages")
+}
+
+fn find_python_pkg_dirs_under_lib(lib_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(lib_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("python") {
+            continue;
+        }
+        for sub in ["site-packages", "dist-packages"] {
+            let sp = p.join(sub);
+            if sp.is_dir() {
+                out.push(sp);
+            }
+        }
+    }
+    out
+}
+
+fn find_venv_site_packages_and_bin(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut pairs = Vec::new();
+
+    // Unix layout: <root>/lib/python*/{site,dist}-packages + <root>/bin
+    let unix_bin = root.join("bin");
+    if unix_bin.is_dir() {
+        for lib_name in ["lib", "lib64"] {
+            for sp in find_python_pkg_dirs_under_lib(&root.join(lib_name)) {
+                pairs.push((sp, unix_bin.clone()));
+            }
+        }
+    }
+
+    // Windows layout: <root>/Lib/site-packages + <root>/Scripts
+    let win_scripts = root.join("Scripts");
+    if win_scripts.is_dir() {
+        for sp_rel in ["Lib/site-packages", "lib/site-packages"] {
+            let sp = root.join(sp_rel);
+            if sp.is_dir() {
+                pairs.push((sp, win_scripts.clone()));
+            }
+        }
+    }
+
+    pairs
+}
+
+fn scan_dist_info_dir(
+    site_packages: &Path,
+    scripts_dir: &Path,
+    installer: PipInstallerKind,
+    allowed_packages: Option<&HashSet<String>>,
+    allowed_apps: Option<&HashSet<String>>,
+    fallback_exe_map: Option<&HashMap<String, PathBuf>>,
+) -> Vec<ManagedApp> {
+    let Ok(entries) = fs::read_dir(site_packages) else {
+        return Vec::new();
+    };
+    let mut apps = Vec::new();
+
+    for entry in entries.flatten() {
+        let dist_dir = entry.path();
+        if !dist_dir.is_dir() {
+            continue;
+        }
+        let Some(fname) = dist_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".dist-info") {
+            continue;
+        }
+
+        let entry_points_path = dist_dir.join("entry_points.txt");
+        let Ok(ep_raw) = fs::read_to_string(&entry_points_path) else {
+            continue;
+        };
+        let scripts = parse_entry_points_txt(&ep_raw);
+        if scripts.is_empty() {
+            continue;
+        }
+
+        let meta_raw = fs::read_to_string(dist_dir.join("METADATA")).unwrap_or_default();
+        let (meta_name, meta_version, meta_summary) = parse_dist_info_metadata(&meta_raw);
+        let fallback_pkg_name = fname
+            .strip_suffix(".dist-info")
+            .and_then(|s| s.split_once('-').map(|(n, _)| n))
+            .unwrap_or(fname)
+            .to_string();
+        let pkg_name = meta_name.unwrap_or(fallback_pkg_name);
+        let norm_pkg = normalize_pep503_name(&pkg_name);
+
+        if let Some(allowed) = allowed_packages {
+            if !allowed.contains(&norm_pkg) {
+                continue;
+            }
+        }
+
+        let description = match (meta_summary, meta_version) {
+            (Some(sum), Some(ver)) => format!("{sum} (v{ver})"),
+            (Some(sum), None) => sum,
+            (None, Some(ver)) => {
+                format!(
+                    "Python package {pkg_name} {ver} ({})",
+                    installer.display_name()
+                )
+            }
+            (None, None) => format!("Python package {pkg_name} ({})", installer.display_name()),
+        };
+
+        for (script_name, _is_gui) in scripts {
+            if is_internal_pip_script(&script_name) {
+                continue;
+            }
+            if let Some(allowed) = allowed_apps {
+                if !allowed.is_empty() && !allowed.contains(&script_name) {
+                    continue;
+                }
+            }
+
+            let exe_path = find_pip_executable_in_dir(scripts_dir, &script_name).or_else(|| {
+                fallback_exe_map
+                    .and_then(|m| m.get(&script_name))
+                    .filter(|p| p.is_file())
+                    .cloned()
+            });
+            let Some(executable) = exe_path else {
+                continue;
+            };
+
+            apps.push(ManagedApp {
+                id: format!("pip:{}:{}", installer.as_str(), slugify(&script_name)),
+                name: friendly_js_display_name(&script_name),
+                description: description.clone(),
+                kind: AppKind::PipApp {
+                    package: pkg_name.clone(),
+                    executable,
+                    installer,
+                    extra_args: Vec::new(),
+                    working_dir: None,
+                    run_in_terminal: false,
+                },
+                launcher: None,
+                icon_path: None,
+                update: UpdateConfig::default(),
+                discovered_source: DiscoverySource::PipPackage,
+                favorite: false,
+                custom_port: None,
+                custom_url: None,
+                notes: String::new(),
+                clean_library_env: None,
+                custom_env_vars: Vec::new(),
+                linux_png_icon_fallback: false,
+            });
+        }
+    }
+
+    apps
+}
+
+fn scan_pipx_venv(venv_dir: &Path) -> Vec<ManagedApp> {
+    let mut allowed_packages = HashSet::new();
+    let mut allowed_apps = HashSet::new();
+    let mut fallback_exe_map = HashMap::new();
+
+    let meta_path = venv_dir.join("pipx_metadata.json");
+    if let Ok(raw) = fs::read_to_string(&meta_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(main_pkg) = val.get("main_package").and_then(Value::as_object) {
+                if let Some(pkg) = main_pkg.get("package").and_then(Value::as_str) {
+                    let norm = normalize_pep503_name(pkg);
+                    if !norm.is_empty() {
+                        allowed_packages.insert(norm);
+                    }
+                }
+                if let Some(apps_arr) = main_pkg.get("apps").and_then(Value::as_array) {
+                    for a in apps_arr.iter().filter_map(Value::as_str) {
+                        let trimmed = a.trim();
+                        if !trimmed.is_empty() {
+                            allowed_apps.insert(trimmed.to_string());
+                        }
+                    }
+                }
+                if let Some(paths_arr) = main_pkg.get("app_paths").and_then(Value::as_array) {
+                    for p in paths_arr.iter().filter_map(Value::as_str) {
+                        let pb = PathBuf::from(p);
+                        if let Some(name) = pb.file_name().and_then(|n| n.to_str()) {
+                            fallback_exe_map.insert(name.to_string(), pb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if allowed_packages.is_empty() {
+        if let Some(dir_name) = venv_dir.file_name().and_then(|n| n.to_str()) {
+            let norm = normalize_pep503_name(dir_name);
+            if !norm.is_empty() {
+                allowed_packages.insert(norm);
+            }
+        }
+    }
+
+    let pkg_filter = (!allowed_packages.is_empty()).then_some(&allowed_packages);
+    let app_filter = (!allowed_apps.is_empty()).then_some(&allowed_apps);
+
+    let mut out = Vec::new();
+    for (sp, bin_dir) in find_venv_site_packages_and_bin(venv_dir) {
+        out.extend(scan_dist_info_dir(
+            &sp,
+            &bin_dir,
+            PipInstallerKind::Pipx,
+            pkg_filter,
+            app_filter,
+            Some(&fallback_exe_map),
+        ));
+    }
+    out
+}
+
+fn scan_uv_tool_dir(tool_dir: &Path) -> Vec<ManagedApp> {
+    let mut allowed_packages = HashSet::new();
+    let mut allowed_apps = HashSet::new();
+    let mut fallback_exe_map = HashMap::new();
+
+    let receipt_path = tool_dir.join("uv-receipt.toml");
+    if let Ok(raw) = fs::read_to_string(&receipt_path) {
+        if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+            if let Some(tool_tbl) = val.get("tool").and_then(toml::Value::as_table) {
+                if let Some(reqs) = tool_tbl.get("requirements").and_then(toml::Value::as_array) {
+                    for req in reqs {
+                        let maybe_name = req
+                            .as_table()
+                            .and_then(|t| t.get("name"))
+                            .and_then(toml::Value::as_str)
+                            .or_else(|| req.as_str());
+                        if let Some(name) = maybe_name {
+                            let norm = normalize_pep503_name(name);
+                            if !norm.is_empty() {
+                                allowed_packages.insert(norm);
+                            }
+                        }
+                    }
+                }
+                if let Some(eps) = tool_tbl.get("entrypoints").and_then(toml::Value::as_array) {
+                    for ep in eps {
+                        if let Some(ep_tbl) = ep.as_table() {
+                            if let Some(ep_name) = ep_tbl.get("name").and_then(toml::Value::as_str)
+                            {
+                                let trimmed = ep_name.trim();
+                                if !trimmed.is_empty() {
+                                    allowed_apps.insert(trimmed.to_string());
+                                    if let Some(inst) = ep_tbl
+                                        .get("install-path")
+                                        .or_else(|| ep_tbl.get("install_path"))
+                                        .and_then(toml::Value::as_str)
+                                    {
+                                        fallback_exe_map
+                                            .insert(trimmed.to_string(), PathBuf::from(inst));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if allowed_packages.is_empty() {
+        if let Some(dir_name) = tool_dir.file_name().and_then(|n| n.to_str()) {
+            let norm = normalize_pep503_name(dir_name);
+            if !norm.is_empty() {
+                allowed_packages.insert(norm);
+            }
+        }
+    }
+
+    let pkg_filter = (!allowed_packages.is_empty()).then_some(&allowed_packages);
+    let app_filter = (!allowed_apps.is_empty()).then_some(&allowed_apps);
+
+    let mut out = Vec::new();
+    for (sp, bin_dir) in find_venv_site_packages_and_bin(tool_dir) {
+        out.extend(scan_dist_info_dir(
+            &sp,
+            &bin_dir,
+            PipInstallerKind::UvTool,
+            pkg_filter,
+            app_filter,
+            Some(&fallback_exe_map),
+        ));
+    }
+    out
+}
+
+fn scan_extra_pip_dir(dir: &Path) -> Vec<ManagedApp> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+
+    // Check if directory itself is a pipx venv or uv tool dir
+    if dir.join("pipx_metadata.json").is_file() {
+        return scan_pipx_venv(dir);
+    }
+    if dir.join("uv-receipt.toml").is_file() {
+        return scan_uv_tool_dir(dir);
+    }
+
+    // Case 1: venv root with lib/python*/site-packages (or Lib/site-packages) + bin/ (or Scripts/)
+    let pairs = find_venv_site_packages_and_bin(dir);
+    if !pairs.is_empty() {
+        let mut out = Vec::new();
+        for (sp, bin_dir) in pairs {
+            out.extend(scan_dist_info_dir(
+                &sp,
+                &bin_dir,
+                PipInstallerKind::Venv,
+                None,
+                None,
+                None,
+            ));
+        }
+        return out;
+    }
+
+    // Case 2: site-packages / dist-packages dir directly
+    if is_site_or_dist_packages_dir(dir) {
+        let mut candidates = Vec::new();
+        if let Some(p1) = dir.parent() {
+            candidates.push(p1.join("bin"));
+            candidates.push(p1.join("Scripts"));
+            if let Some(p2) = p1.parent() {
+                candidates.push(p2.join("bin"));
+                candidates.push(p2.join("Scripts"));
+                if let Some(p3) = p2.parent() {
+                    candidates.push(p3.join("bin"));
+                    candidates.push(p3.join("Scripts"));
+                }
+            }
+        }
+        if let Some(user) = UserDirs::new() {
+            candidates.push(user.home_dir().join(".local").join("bin"));
+        }
+        if let Some(scripts_dir) = candidates.into_iter().find(|c| c.is_dir()) {
+            return scan_dist_info_dir(dir, &scripts_dir, PipInstallerKind::Venv, None, None, None);
+        }
+        return Vec::new();
+    }
+
+    // Case 3: bin / Scripts dir -> look for sibling site-packages under parent
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin") || n.eq_ignore_ascii_case("Scripts"))
+    {
+        if let Some(parent) = dir.parent() {
+            let mut out = Vec::new();
+            for (sp, bin_dir) in find_venv_site_packages_and_bin(parent) {
+                if bin_dir == dir {
+                    out.extend(scan_dist_info_dir(
+                        &sp,
+                        dir,
+                        PipInstallerKind::Venv,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            return out;
+        }
+    }
+
+    Vec::new()
+}
+
+/// Pure-Rust discovery of Python CLI/GUI apps installed via `pip`, `pipx`, `uv tool`, `pyenv`, or custom venv dirs.
+/// Spawns zero subprocesses and skips `/usr/lib/python3/dist-packages` to avoid system distro noise.
+pub fn scan_pip_apps(extra_pip_dirs: &[PathBuf]) -> Vec<ManagedApp> {
+    let mut apps = Vec::new();
+    let home = UserDirs::new().map(|u| u.home_dir().to_path_buf());
+
+    // 1. User pip site-packages ↔ scripts dir
+    if let Some(h) = &home {
+        #[cfg(target_os = "linux")]
+        {
+            let local_bin = h.join(".local").join("bin");
+            if local_bin.is_dir() {
+                for sp in find_python_pkg_dirs_under_lib(&h.join(".local").join("lib")) {
+                    apps.extend(scan_dist_info_dir(
+                        &sp,
+                        &local_bin,
+                        PipInstallerKind::Pip,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for ver_dir in sorted_child_dirs_desc(&h.join("Library").join("Python")) {
+                let bin = ver_dir.join("bin");
+                let sp = ver_dir.join("lib").join("python").join("site-packages");
+                if bin.is_dir() && sp.is_dir() {
+                    apps.extend(scan_dist_info_dir(
+                        &sp,
+                        &bin,
+                        PipInstallerKind::Pip,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = env::var_os("APPDATA").map(PathBuf::from) {
+            for ver_dir in sorted_child_dirs_desc(&appdata.join("Python")) {
+                let scripts = ver_dir.join("Scripts");
+                let sp = ver_dir.join("site-packages");
+                if scripts.is_dir() && sp.is_dir() {
+                    apps.extend(scan_dist_info_dir(
+                        &sp,
+                        &scripts,
+                        PipInstallerKind::Pip,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            for ver_dir in sorted_child_dirs_desc(&local.join("Programs").join("Python")) {
+                let scripts = ver_dir.join("Scripts");
+                let sp = ver_dir.join("Lib").join("site-packages");
+                if scripts.is_dir() && sp.is_dir() {
+                    apps.extend(scan_dist_info_dir(
+                        &sp,
+                        &scripts,
+                        PipInstallerKind::Pip,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. pipx venvs (reading pipx_metadata.json to skip transitive dependencies)
+    let mut pipx_venvs_dirs = Vec::new();
+    if let Some(pipx_home) = env::var_os("PIPX_HOME") {
+        pipx_venvs_dirs.push(PathBuf::from(pipx_home).join("venvs"));
+    }
+    if let Some(h) = &home {
+        pipx_venvs_dirs.push(h.join(".local/pipx/venvs"));
+        pipx_venvs_dirs.push(h.join(".local/share/pipx/venvs"));
+        #[cfg(target_os = "macos")]
+        pipx_venvs_dirs.push(h.join("Library/Application Support/pipx/venvs"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    pipx_venvs_dirs.push(PathBuf::from("/opt/pipx/venvs"));
+    #[cfg(target_os = "windows")]
+    if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        pipx_venvs_dirs.push(local.join("pipx").join("venvs"));
+    }
+    let mut seen_pipx_roots = HashSet::new();
+    for venvs_root in pipx_venvs_dirs {
+        if !venvs_root.is_dir() || !seen_pipx_roots.insert(venvs_root.clone()) {
+            continue;
+        }
+        for venv_dir in sorted_child_dirs_desc(&venvs_root) {
+            apps.extend(scan_pipx_venv(&venv_dir));
+        }
+    }
+
+    // 3. uv tools (reading uv-receipt.toml)
+    let mut uv_tool_dirs = Vec::new();
+    if let Some(uv_dir) = env::var_os("UV_TOOL_DIR") {
+        uv_tool_dirs.push(PathBuf::from(uv_dir));
+    }
+    if let Some(h) = &home {
+        uv_tool_dirs.push(h.join(".local/share/uv/tools"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = env::var_os("APPDATA").map(PathBuf::from) {
+            uv_tool_dirs.push(appdata.join("uv").join("tools"));
+        }
+        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            uv_tool_dirs.push(local.join("uv").join("tools"));
+        }
+    }
+    let mut seen_uv_roots = HashSet::new();
+    for tools_root in uv_tool_dirs {
+        if !tools_root.is_dir() || !seen_uv_roots.insert(tools_root.clone()) {
+            continue;
+        }
+        for tool_dir in sorted_child_dirs_desc(&tools_root) {
+            apps.extend(scan_uv_tool_dir(&tool_dir));
+        }
+    }
+
+    // 4. pyenv versions & /usr/local (skip /usr/lib/python3/dist-packages!)
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut pyenv_roots = Vec::new();
+        if let Some(py_env) = env::var_os("PYENV_ROOT") {
+            pyenv_roots.push(PathBuf::from(py_env));
+        }
+        if let Some(h) = &home {
+            pyenv_roots.push(h.join(".pyenv"));
+        }
+        for root in pyenv_roots {
+            for ver_dir in sorted_child_dirs_desc(&root.join("versions")) {
+                for (sp, bin_dir) in find_venv_site_packages_and_bin(&ver_dir) {
+                    apps.extend(scan_dist_info_dir(
+                        &sp,
+                        &bin_dir,
+                        PipInstallerKind::Pip,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+
+        let usr_local_bin = PathBuf::from("/usr/local/bin");
+        if usr_local_bin.is_dir() {
+            for sp in find_python_pkg_dirs_under_lib(Path::new("/usr/local/lib")) {
+                apps.extend(scan_dist_info_dir(
+                    &sp,
+                    &usr_local_bin,
+                    PipInstallerKind::Pip,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+
+    // 5. User-configured extra_pip_dirs
+    for extra_dir in extra_pip_dirs {
+        apps.extend(scan_extra_pip_dir(extra_dir));
+    }
+
+    // Deduplicate by ID and canonical executable path
+    let mut seen_ids = HashSet::new();
+    let mut seen_exes = HashSet::new();
+    apps.retain(|app| {
+        if !seen_ids.insert(app.id.clone()) {
+            return false;
+        }
+        if let AppKind::PipApp { executable, .. } = &app.kind {
+            let canon = fs::canonicalize(executable).unwrap_or_else(|_| executable.clone());
+            if !seen_exes.insert(canon) {
+                return false;
+            }
+        }
+        true
+    });
+
+    apps
 }
 
 fn build_appimage_entry(path: PathBuf) -> Option<ManagedApp> {
@@ -1042,6 +1833,9 @@ fn build_appimage_entry(path: PathBuf) -> Option<ManagedApp> {
         custom_port: None,
         custom_url: None,
         notes: String::new(),
+        clean_library_env: None,
+        custom_env_vars: Vec::new(),
+        linux_png_icon_fallback: false,
     })
 }
 
@@ -1363,10 +2157,10 @@ fn parse_system_desktop_entry(path: &Path, content: &str) -> Option<SystemDeskto
 
 /// Derives a friendly display title from an AppImage filename.
 pub fn clean_appimage_display_name(filename: &str) -> String {
-    let stem = filename
-        .strip_suffix(".AppImage")
-        .or_else(|| filename.strip_suffix(".appimage"))
-        .unwrap_or(filename);
+    let stem = match filename.rsplit_once('.') {
+        Some((base, ext)) if ext.eq_ignore_ascii_case("appimage") => base,
+        _ => filename,
+    };
 
     let tokens: Vec<&str> = stem.split(['-', '_']).collect();
     let mut kept = Vec::new();
@@ -1374,16 +2168,34 @@ pub fn clean_appimage_display_name(filename: &str) -> String {
         let lower = tok.to_ascii_lowercase();
         let is_arch = matches!(
             lower.as_str(),
-            "x86" | "x86_64" | "amd64" | "arm64" | "aarch64" | "linux" | "x64"
+            "x86"
+                | "x86_64"
+                | "amd64"
+                | "arm64"
+                | "aarch64"
+                | "linux"
+                | "x64"
+                | "i386"
+                | "i686"
+                | "armv7"
+                | "armv7l"
+                | "linux64"
+                | "gnu"
+                | "musl"
+                | "portable"
         );
-        let is_version = tok
-            .trim_start_matches('v')
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit())
-            && tok.contains('.');
+        let stripped_v = tok.trim_start_matches(['v', 'V']);
+        let is_dot_version = !stripped_v.is_empty()
+            && stripped_v
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+            && stripped_v.contains('.');
+        let is_v_num = (tok.starts_with('v') || tok.starts_with('V'))
+            && tok.len() > 1
+            && tok[1..].chars().all(|c| c.is_ascii_digit());
 
-        if (is_arch || is_version) && !kept.is_empty() {
+        if (is_arch || is_dot_version || is_v_num) && !kept.is_empty() {
             break;
         }
         kept.push(tok);
@@ -1395,6 +2207,21 @@ pub fn clean_appimage_display_name(filename: &str) -> String {
     } else {
         joined
     }
+}
+
+/// Computes the canonical `<slug>.AppImage` filename from a display name or fallback filename.
+/// Examples:
+/// - `canonical_appimage_filename("", "applicazione-1.0.3-x86.appimage")` -> `"applicazione.AppImage"`
+/// - `canonical_appimage_filename("LM Studio", "fallback.AppImage")` -> `"lm-studio.AppImage"`
+pub fn canonical_appimage_filename(display_name: &str, fallback_filename: &str) -> String {
+    let source = if !display_name.trim().is_empty() {
+        display_name.trim()
+    } else {
+        fallback_filename.trim()
+    };
+    let cleaned = clean_appimage_display_name(source);
+    let slug = slugify(&cleaned);
+    format!("{slug}.AppImage")
 }
 
 pub fn friendly_js_display_name(pkg: &str) -> String {
@@ -1425,6 +2252,15 @@ fn is_default_generated_name(app: &ManagedApp) -> bool {
                         || app.name.eq_ignore_ascii_case(&friendly_js_display_name(b))
                 })
         }
+        AppKind::PipApp { executable, .. } => executable
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| {
+                app.name.eq_ignore_ascii_case(stem)
+                    || app
+                        .name
+                        .eq_ignore_ascii_case(&friendly_js_display_name(stem))
+            }),
         AppKind::AppImage { path, .. } => path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1456,6 +2292,21 @@ fn find_matching_app_index(
                         if runner == cand_runner
                             && strip_explicit_version(package.trim()).eq_ignore_ascii_case(norm_cand)
                 )
+            }) {
+                return Some(idx);
+            }
+        }
+        AppKind::PipApp {
+            executable: cand_exe,
+            ..
+        } => {
+            let cand_canon = fs::canonicalize(cand_exe).ok();
+            if let Some(idx) = result.iter().position(|existing| match &existing.kind {
+                AppKind::PipApp { executable, .. } => {
+                    executable == cand_exe
+                        || (cand_canon.is_some() && fs::canonicalize(executable).ok() == cand_canon)
+                }
+                _ => false,
             }) {
                 return Some(idx);
             }
@@ -1604,6 +2455,7 @@ fn adopt_desktop_entry_into_app(
         }
         (
             AppKind::JsRunner { working_dir, .. }
+            | AppKind::PipApp { working_dir, .. }
             | AppKind::AppImage { working_dir, .. }
             | AppKind::CliCommand { working_dir, .. },
             _,
@@ -1788,6 +2640,7 @@ pub fn scan_all(
     for (nm_dir, runner) in default_global_js_dirs() {
         discovered.extend(scan_global_js_dir(&nm_dir, runner));
     }
+    discovered.extend(scan_pip_apps(&config.extra_pip_dirs));
 
     let mut folders = default_appimage_folders();
     for f in &config.appimage_folders {
@@ -1936,6 +2789,9 @@ mod tests {
             custom_port: Some(5173),
             custom_url: None,
             notes: String::new(),
+            clean_library_env: Some(true),
+            custom_env_vars: vec!["FOO=bar".to_string()],
+            linux_png_icon_fallback: true,
         }];
 
         let discovered = vec![ManagedApp {
@@ -1958,6 +2814,9 @@ mod tests {
             custom_port: None,
             custom_url: None,
             notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
         }];
 
         let merged = merge_discovered_apps(&existing, discovered, &paths);
@@ -1966,6 +2825,9 @@ mod tests {
         assert_eq!(merged[0].description, "Next Generation Frontend Tooling");
         assert!(merged[0].favorite);
         assert_eq!(merged[0].custom_port, Some(5173));
+        assert_eq!(merged[0].clean_library_env, Some(true));
+        assert_eq!(merged[0].custom_env_vars, vec!["FOO=bar".to_string()]);
+        assert!(merged[0].linux_png_icon_fallback);
     }
 
     #[cfg(target_os = "linux")]
@@ -2038,6 +2900,9 @@ mod tests {
             custom_port: None,
             custom_url: None,
             notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
         }];
 
         let discovered_from_launchers = crate::launcher::discover_apps_from_linux_launchers(&paths);
@@ -2147,5 +3012,177 @@ mod tests {
         let (port2, url2) = parse_help_for_port_and_url(help_flags);
         assert_eq!(port2, Some(8080));
         assert_eq!(url2.as_deref(), Some("http://localhost:8080/ui"));
+    }
+
+    #[test]
+    fn canonical_naming_and_extended_cleaning() {
+        assert_eq!(
+            clean_appimage_display_name("applicazione-1.0.3-x86.appimage"),
+            "applicazione"
+        );
+        assert_eq!(
+            clean_appimage_display_name("MyTool-2.1.0-i686-musl-portable.APPIMAGE"),
+            "MyTool"
+        );
+        assert_eq!(
+            clean_appimage_display_name("Cool_App-v3-armv7l-linux64.AppImage"),
+            "Cool App"
+        );
+        assert_eq!(
+            canonical_appimage_filename("", "applicazione-1.0.3-x86.appimage"),
+            "applicazione.AppImage"
+        );
+        assert_eq!(
+            canonical_appimage_filename("LM Studio", "LM_Studio-0.3.5-arm64.appimage"),
+            "lm-studio.AppImage"
+        );
+        assert_eq!(
+            canonical_appimage_filename("applicazione-1.0.3-x86.appimage", "fallback.AppImage"),
+            "applicazione.AppImage"
+        );
+    }
+
+    #[test]
+    fn scans_pip_dist_info_pipx_metadata_and_uv_receipt() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Plain venv with user tool + internal packaging script
+        let venv_dir = dir.path().join("my-venv");
+        let venv_bin = venv_dir.join("bin");
+        let venv_sp = venv_dir.join("lib/python3.12/site-packages");
+        fs::create_dir_all(&venv_bin).unwrap();
+        fs::create_dir_all(venv_sp.join("yt_dlp-2026.1.0.dist-info")).unwrap();
+        fs::create_dir_all(venv_sp.join("pip-25.0.dist-info")).unwrap();
+        fs::create_dir_all(venv_sp.join("charset_normalizer-3.4.0.dist-info")).unwrap();
+
+        fs::write(venv_bin.join("yt-dlp"), "#!/bin/sh\n").unwrap();
+        fs::write(venv_bin.join("pip"), "#!/bin/sh\n").unwrap();
+        fs::write(venv_bin.join("normalizer"), "#!/bin/sh\n").unwrap();
+
+        fs::write(
+            venv_sp.join("yt_dlp-2026.1.0.dist-info/METADATA"),
+            "Metadata-Version: 2.1\nName: yt-dlp\nVersion: 2026.1.0\nSummary: Feature-rich downloader\n\nBody text: Name: ignored\n",
+        )
+        .unwrap();
+        fs::write(
+            venv_sp.join("yt_dlp-2026.1.0.dist-info/entry_points.txt"),
+            "[console_scripts]\nyt-dlp = yt_dlp:main\nmissing-exe = yt_dlp:missing\n",
+        )
+        .unwrap();
+        fs::write(
+            venv_sp.join("pip-25.0.dist-info/entry_points.txt"),
+            "[console_scripts]\npip = pip._internal.cli.main:main\n",
+        )
+        .unwrap();
+        fs::write(
+            venv_sp.join("charset_normalizer-3.4.0.dist-info/entry_points.txt"),
+            "[console_scripts]\nnormalizer = charset_normalizer.cli:cli_detect\n",
+        )
+        .unwrap();
+
+        // 2. pipx venv with transitive dependency that MUST be skipped
+        let pipx_venv = dir.path().join("pipx-httpie");
+        let pipx_bin = pipx_venv.join("bin");
+        let pipx_sp = pipx_venv.join("lib/python3.12/site-packages");
+        fs::create_dir_all(&pipx_bin).unwrap();
+        fs::create_dir_all(pipx_sp.join("httpie-3.2.4.dist-info")).unwrap();
+        fs::create_dir_all(pipx_sp.join("rich_dep-1.0.0.dist-info")).unwrap();
+        fs::write(pipx_bin.join("http"), "#!/bin/sh\n").unwrap();
+        fs::write(pipx_bin.join("https"), "#!/bin/sh\n").unwrap();
+        fs::write(pipx_bin.join("rich-cli"), "#!/bin/sh\n").unwrap();
+        fs::write(
+            pipx_venv.join("pipx_metadata.json"),
+            r#"{"main_package":{"package":"httpie","apps":["http"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pipx_sp.join("httpie-3.2.4.dist-info/METADATA"),
+            "Name: httpie\nVersion: 3.2.4\nSummary: Modern HTTP client\n",
+        )
+        .unwrap();
+        fs::write(
+            pipx_sp.join("httpie-3.2.4.dist-info/entry_points.txt"),
+            "[console_scripts]\nhttp = httpie.__main__:main\nhttps = httpie.__main__:main\n",
+        )
+        .unwrap();
+        fs::write(
+            pipx_sp.join("rich_dep-1.0.0.dist-info/METADATA"),
+            "Name: rich-dep\nVersion: 1.0.0\n",
+        )
+        .unwrap();
+        fs::write(
+            pipx_sp.join("rich_dep-1.0.0.dist-info/entry_points.txt"),
+            "[console_scripts]\nrich-cli = rich_dep:main\n",
+        )
+        .unwrap();
+
+        // 3. uv tool dir with uv-receipt.toml and transitive dep
+        let uv_tool = dir.path().join("uv-ruff");
+        let uv_bin = uv_tool.join("bin");
+        let uv_sp = uv_tool.join("lib/python3.12/site-packages");
+        fs::create_dir_all(&uv_bin).unwrap();
+        fs::create_dir_all(uv_sp.join("ruff-0.9.0.dist-info")).unwrap();
+        fs::create_dir_all(uv_sp.join("helper_dep-0.1.0.dist-info")).unwrap();
+        fs::write(uv_bin.join("ruff"), "#!/bin/sh\n").unwrap();
+        fs::write(uv_bin.join("helper"), "#!/bin/sh\n").unwrap();
+        fs::write(
+            uv_tool.join("uv-receipt.toml"),
+            r#"
+[tool]
+requirements = [{ name = "ruff" }]
+entrypoints = [{ name = "ruff", install-path = "/tmp/fake/ruff" }]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            uv_sp.join("ruff-0.9.0.dist-info/METADATA"),
+            "Name: ruff\nVersion: 0.9.0\nSummary: Fast Python linter\n",
+        )
+        .unwrap();
+        fs::write(
+            uv_sp.join("ruff-0.9.0.dist-info/entry_points.txt"),
+            "[gui_scripts]\nruff = ruff:main\n",
+        )
+        .unwrap();
+        fs::write(
+            uv_sp.join("helper_dep-0.1.0.dist-info/METADATA"),
+            "Name: helper-dep\n",
+        )
+        .unwrap();
+        fs::write(
+            uv_sp.join("helper_dep-0.1.0.dist-info/entry_points.txt"),
+            "[console_scripts]\nhelper = helper:main\n",
+        )
+        .unwrap();
+
+        let found = scan_pip_apps(&[venv_dir.clone(), pipx_venv.clone(), uv_tool.clone()]);
+        let test_found: Vec<&ManagedApp> = found
+            .iter()
+            .filter(|a| match &a.kind {
+                AppKind::PipApp { executable, .. } => executable.starts_with(dir.path()),
+                _ => false,
+            })
+            .collect();
+        let ids: Vec<&str> = test_found.iter().map(|a| a.id.as_str()).collect();
+        assert!(ids.contains(&"pip:venv:yt-dlp"), "ids={ids:?}");
+        assert!(ids.contains(&"pip:pipx:http"), "ids={ids:?}");
+        assert!(ids.contains(&"pip:uv:ruff"), "ids={ids:?}");
+        assert_eq!(test_found.len(), 3, "unexpected extra apps: {ids:?}");
+
+        let yt = test_found
+            .iter()
+            .find(|a| a.id == "pip:venv:yt-dlp")
+            .unwrap();
+        assert_eq!(yt.description, "Feature-rich downloader (v2026.1.0)");
+        assert_eq!(yt.discovered_source, DiscoverySource::PipPackage);
+        assert!(matches!(
+            &yt.kind,
+            AppKind::PipApp {
+                package,
+                installer: PipInstallerKind::Venv,
+                run_in_terminal: false,
+                ..
+            } if package == "yt-dlp"
+        ));
     }
 }

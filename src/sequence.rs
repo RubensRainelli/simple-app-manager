@@ -33,7 +33,10 @@ use crate::launcher::{prepare_macos_bundle_icon, xml_escape};
 use crate::models::{
     AppKind, AppSequence, JsRunnerKind, LauncherInfo, ManagedApp, RunnerStatus, SequenceStepTarget,
 };
-use crate::process_manager::{open_url_in_browser, ProcessManager};
+use crate::process_manager::{
+    apply_clean_env_to_command, open_url_in_browser, parse_custom_env_entries, ProcessManager,
+    LIBRARY_ENV_KEYS,
+};
 use crate::scanner::strip_desktop_field_codes;
 use crate::storage::atomic_write;
 
@@ -118,13 +121,10 @@ pub fn launch_desktop_app(
     let mut cmd = Command::new(prog);
     cmd.args(&tokens[1..])
         .env("PATH", enriched_path)
-        .env_remove("APPIMAGE")
-        .env_remove("APPDIR")
-        .env_remove("OWD")
-        .env_remove("ARGV0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    apply_clean_env_to_command(&mut cmd, true, &[]);
 
     #[cfg(target_os = "windows")]
     {
@@ -133,10 +133,16 @@ pub fn launch_desktop_app(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed starting desktop app '{prog}': {e}"))?;
-    Ok(child.id())
+    let pid = child.id();
+    let _ = thread::Builder::new()
+        .name(format!("sam-reap-desk-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
 }
 
 /// Runs an `AppSequence` step-by-step, respecting running-app skips, port readiness waits, and inter-step delays.
@@ -254,6 +260,17 @@ fn render_managed_app_posix_exec(app: &ManagedApp) -> String {
             }
             parts.join(" ")
         }
+        AppKind::PipApp {
+            executable,
+            extra_args,
+            ..
+        } => {
+            let mut parts = vec![posix_shell_quote(&executable.to_string_lossy())];
+            for a in extra_args {
+                parts.push(posix_shell_quote(a));
+            }
+            parts.join(" ")
+        }
         AppKind::CliCommand {
             command,
             extra_args,
@@ -266,6 +283,27 @@ fn render_managed_app_posix_exec(app: &ManagedApp) -> String {
             parts.join(" ")
         }
     }
+}
+
+fn render_posix_env_prefix(app: &ManagedApp) -> Vec<String> {
+    let mut env_cmds = Vec::new();
+    let (sets, unsets) = parse_custom_env_entries(&app.custom_env_vars);
+    let mut to_unset: Vec<&str> = Vec::new();
+    if app.effective_clean_library_env() {
+        to_unset.extend_from_slice(LIBRARY_ENV_KEYS);
+    }
+    for key in &unsets {
+        if !to_unset.contains(&key.as_str()) {
+            to_unset.push(key.as_str());
+        }
+    }
+    if !to_unset.is_empty() {
+        env_cmds.push(format!("unset {}", to_unset.join(" ")));
+    }
+    for (k, v) in sets {
+        env_cmds.push(format!("export {k}={}", posix_shell_quote(&v)));
+    }
+    env_cmds
 }
 
 fn render_posix_sequence_script(
@@ -304,10 +342,20 @@ fn render_posix_sequence_script(
                     let pid_path = pid_dir.join(format!("{}.pid", app.slug()));
                     pid_file_opt = Some(pid_path.clone());
                     let cmd_str = render_managed_app_posix_exec(app);
+                    let env_cmds = render_posix_env_prefix(app);
                     if let Some(wd) = app.kind.working_dir() {
+                        let mut parts =
+                            vec![format!("cd {}", posix_shell_quote(&wd.to_string_lossy()))];
+                        parts.extend(env_cmds);
                         launch_lines.push(format!(
-                            "(cd {} && nohup {cmd_str} >/dev/null 2>&1 & echo $! > {})",
-                            posix_shell_quote(&wd.to_string_lossy()),
+                            "({} && nohup {cmd_str} >/dev/null 2>&1 & echo $! > {})",
+                            parts.join(" && "),
+                            posix_shell_quote(&pid_path.to_string_lossy())
+                        ));
+                    } else if !env_cmds.is_empty() {
+                        launch_lines.push(format!(
+                            "({}; nohup {cmd_str} >/dev/null 2>&1 & echo $! > {})",
+                            env_cmds.join("; "),
                             posix_shell_quote(&pid_path.to_string_lossy())
                         ));
                     } else {
@@ -423,54 +471,88 @@ pub fn render_sequence_windows_cmd(
         "@echo off".to_string(),
         "setlocal".to_string(),
         format!("set \"PATH={enriched_path};%PATH%\""),
+        "set \"APPIMAGE=\"".to_string(),
+        "set \"APPDIR=\"".to_string(),
+        "set \"OWD=\"".to_string(),
+        "set \"ARGV0=\"".to_string(),
         String::new(),
     ];
 
     let total = seq.steps.len();
     for (idx, step) in seq.steps.iter().enumerate() {
         lines.push(format!("rem Step {}: {}", idx + 1, step.display_label()));
+        let mut step_env_lines: Vec<String> = Vec::new();
         let cmd_line = match &step.target {
-            SequenceStepTarget::ManagedApp { app_id, .. } => apps
-                .iter()
-                .find(|a| &a.id == app_id)
-                .map(|app| match &app.kind {
-                    AppKind::AppImage {
-                        path, extra_args, ..
-                    } => {
-                        let mut p = vec![format!("\"{}\"", path.to_string_lossy())];
-                        p.extend(extra_args.iter().map(|a| win_quote(a)));
-                        format!("start \"\" {}", p.join(" "))
-                    }
-                    AppKind::JsRunner {
-                        runner,
-                        package,
-                        version_spec,
-                        extra_args,
-                        ..
-                    } => {
-                        let mut p = vec![runner.executable_name().to_string()];
-                        if *runner == JsRunnerKind::Npx {
-                            p.push("--yes".to_string());
+            SequenceStepTarget::ManagedApp { app_id, .. } => {
+                apps.iter().find(|a| &a.id == app_id).map(|app| {
+                    let (sets, unsets) = parse_custom_env_entries(&app.custom_env_vars);
+                    if app.effective_clean_library_env() {
+                        for &key in LIBRARY_ENV_KEYS {
+                            step_env_lines.push(format!("set \"{key}=\""));
                         }
-                        p.push(win_quote(&version_spec.format_package_arg(package)));
-                        p.extend(extra_args.iter().map(|a| win_quote(a)));
-                        format!("start \"\" cmd /c {}", p.join(" "))
                     }
-                    AppKind::CliCommand {
-                        command,
-                        extra_args,
-                        run_in_terminal,
-                        ..
-                    } => {
-                        let mut p = vec![win_quote(command.trim())];
-                        p.extend(extra_args.iter().map(|a| win_quote(a)));
-                        if *run_in_terminal {
-                            format!("start \"\" cmd /k {}", p.join(" "))
-                        } else {
+                    for key in unsets {
+                        step_env_lines.push(format!("set \"{key}=\""));
+                    }
+                    for (k, v) in sets {
+                        let safe_v = v.replace('"', "\"\"").replace('%', "%%");
+                        step_env_lines.push(format!("set \"{k}={safe_v}\""));
+                    }
+
+                    match &app.kind {
+                        AppKind::AppImage {
+                            path, extra_args, ..
+                        } => {
+                            let mut p = vec![format!("\"{}\"", path.to_string_lossy())];
+                            p.extend(extra_args.iter().map(|a| win_quote(a)));
                             format!("start \"\" {}", p.join(" "))
                         }
+                        AppKind::JsRunner {
+                            runner,
+                            package,
+                            version_spec,
+                            extra_args,
+                            ..
+                        } => {
+                            let mut p = vec![runner.executable_name().to_string()];
+                            if *runner == JsRunnerKind::Npx {
+                                p.push("--yes".to_string());
+                            }
+                            p.push(win_quote(&version_spec.format_package_arg(package)));
+                            p.extend(extra_args.iter().map(|a| win_quote(a)));
+                            format!("start \"\" cmd /c {}", p.join(" "))
+                        }
+                        AppKind::PipApp {
+                            executable,
+                            extra_args,
+                            run_in_terminal,
+                            ..
+                        } => {
+                            let mut p = vec![win_quote(&executable.to_string_lossy())];
+                            p.extend(extra_args.iter().map(|a| win_quote(a)));
+                            if *run_in_terminal {
+                                format!("start \"\" cmd /k {}", p.join(" "))
+                            } else {
+                                format!("start \"\" {}", p.join(" "))
+                            }
+                        }
+                        AppKind::CliCommand {
+                            command,
+                            extra_args,
+                            run_in_terminal,
+                            ..
+                        } => {
+                            let mut p = vec![win_quote(command.trim())];
+                            p.extend(extra_args.iter().map(|a| win_quote(a)));
+                            if *run_in_terminal {
+                                format!("start \"\" cmd /k {}", p.join(" "))
+                            } else {
+                                format!("start \"\" {}", p.join(" "))
+                            }
+                        }
                     }
-                }),
+                })
+            }
             SequenceStepTarget::DesktopApp {
                 exec, desktop_file, ..
             } => {
@@ -484,7 +566,14 @@ pub fn render_sequence_windows_cmd(
         };
 
         if let Some(c) = cmd_line {
-            lines.push(c);
+            if !step_env_lines.is_empty() {
+                lines.push("setlocal".to_string());
+                lines.extend(step_env_lines);
+                lines.push(c);
+                lines.push("endlocal".to_string());
+            } else {
+                lines.push(c);
+            }
         }
 
         if let Some(port) = step.wait_for_port {
@@ -764,6 +853,9 @@ mod tests {
             custom_port: Some(8000),
             custom_url: None,
             notes: String::new(),
+            clean_library_env: None,
+            custom_env_vars: Vec::new(),
+            linux_png_icon_fallback: false,
         };
 
         let seq = AppSequence {
@@ -806,6 +898,73 @@ mod tests {
         assert!(script.contains("nohup lemond serve >/dev/null 2>&1 &"));
         assert!(script.contains("sleep 2"));
         assert!(script.contains("xdg-open http://localhost:8000"));
+    }
+
+    #[test]
+    fn renders_pip_app_and_env_overrides_in_sequences() {
+        let pip_app = ManagedApp {
+            id: "pip:pipx:open-webui".to_string(),
+            name: "Open WebUI".to_string(),
+            description: String::new(),
+            kind: AppKind::PipApp {
+                package: "open-webui".to_string(),
+                executable: PathBuf::from("/home/u/.local/bin/open-webui"),
+                installer: crate::models::PipInstallerKind::Pipx,
+                extra_args: vec!["serve".to_string()],
+                working_dir: None,
+                run_in_terminal: false,
+            },
+            launcher: None,
+            icon_path: None,
+            update: UpdateConfig::default(),
+            discovered_source: DiscoverySource::PipPackage,
+            favorite: false,
+            custom_port: Some(8080),
+            custom_url: None,
+            notes: String::new(),
+            clean_library_env: Some(true),
+            custom_env_vars: vec![
+                "PORT=8080".to_string(),
+                "-LD_PRELOAD".to_string(),
+                "unset DEBUG".to_string(),
+            ],
+            linux_png_icon_fallback: false,
+        };
+
+        let seq = AppSequence {
+            id: "seq:pip".to_string(),
+            name: "Pip Seq".to_string(),
+            description: String::new(),
+            steps: vec![SequenceStep {
+                target: SequenceStepTarget::ManagedApp {
+                    app_id: "pip:pipx:open-webui".to_string(),
+                    label: "Open WebUI".to_string(),
+                },
+                wait_after_secs: 0,
+                wait_for_port: None,
+                port_timeout_secs: 5,
+                skip_if_running: false,
+            }],
+            launcher: None,
+            icon_path: None,
+        };
+
+        let posix = render_sequence_linux_wrapper(
+            &seq,
+            std::slice::from_ref(&pip_app),
+            "/usr/bin",
+            Path::new("/tmp/pids"),
+        );
+        assert!(posix.contains("unset LD_LIBRARY_PATH"));
+        assert!(posix.contains("DEBUG"));
+        assert!(posix.contains("export PORT=8080"));
+        assert!(posix.contains("nohup /home/u/.local/bin/open-webui serve >/dev/null 2>&1 &"));
+
+        let win = render_sequence_windows_cmd(&seq, &[pip_app], r"C:\Windows\System32");
+        assert!(win.contains("set \"PORT=8080\""));
+        assert!(win.contains("set \"LD_LIBRARY_PATH=\""));
+        assert!(win.contains("set \"DEBUG=\""));
+        assert!(win.contains("open-webui"));
     }
 
     #[test]

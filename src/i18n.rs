@@ -304,6 +304,60 @@ pub enum TextKey {
     ErrNameRequired,
     ErrPathRequired,
     ErrUrlRequired,
+
+    // Top-bar window controls
+    BtnMinimizeToTray,
+    BtnMinimizeWindow,
+    BtnQuitApp,
+    TooltipMinimizeToTray,
+    TooltipMinimizeWindow,
+    TooltipQuitApp,
+
+    // UI scaling
+    FieldUiScale,
+    UiScaleHint,
+    BtnResetZoom,
+
+    // Pip apps
+    FilterPip,
+    TabAddJsOrPip,
+    AddModeJs,
+    AddModePip,
+    PipPackageLabel,
+    PipExecutableLabel,
+    PipInstallerLabel,
+    BtnAddPipApp,
+    ErrPipPackageOrExecRequired,
+    PipEmptyHint,
+    PipDetectedListHeading,
+    BtnUseDetectedPip,
+    SettingExtraPipDirs,
+
+    // Web icon URL & WebP/PNG fallback
+    FieldIconUrlHint,
+    BtnFetchIcon,
+    IconFetchingStatus,
+    IconConvertedWebpNote,
+    FieldLinuxPngFallback,
+    HintLinuxPngFallback,
+
+    // Environment & inline launcher field mini-explanations
+    SectionEnvironment,
+    FieldCleanLibraryEnv,
+    HintCleanLibraryEnv,
+    FieldCustomEnvVars,
+    HintCustomEnvVars,
+    HintDisplayName,
+    HintDescription,
+    HintCategories,
+    HintExtraArgs,
+    HintWorkingDir,
+    HintCustomIcon,
+    HintCustomPort,
+    HintTargetUrl,
+    HintVersionSpec,
+    HintUpdateUrl,
+    HintTerminalMode,
 }
 
 /// Returns the localized string for `key` in `lang`.
@@ -767,6 +821,104 @@ pub fn t(lang: Language, key: TextKey) -> &'static str {
         (Language::It, TextKey::ErrPathRequired) => "Seleziona un percorso file valido.",
         (Language::En, TextKey::ErrUrlRequired) => "Please enter a valid http:// or https:// URL.",
         (Language::It, TextKey::ErrUrlRequired) => "Inserisci un URL http:// o https:// valido.",
+
+        // Top-bar window controls
+        (Language::En, TextKey::BtnMinimizeToTray) => "Tray",
+        (Language::It, TextKey::BtnMinimizeToTray) => "Tray",
+        (Language::En, TextKey::BtnMinimizeWindow) => "Min",
+        (Language::It, TextKey::BtnMinimizeWindow) => "Riduci",
+        (Language::En, TextKey::BtnQuitApp) => "Quit",
+        (Language::It, TextKey::BtnQuitApp) => "Esci",
+        (Language::En, TextKey::TooltipMinimizeToTray) => "Hide window to the system tray (keeps background monitoring active)",
+        (Language::It, TextKey::TooltipMinimizeToTray) => "Nascondi la finestra nella barra di sistema (mantiene attivo il monitoraggio)",
+        (Language::En, TextKey::TooltipMinimizeWindow) => "Minimize window to the taskbar",
+        (Language::It, TextKey::TooltipMinimizeWindow) => "Riduci a icona nella barra delle applicazioni",
+        (Language::En, TextKey::TooltipQuitApp) => "Quit Simple App Manager completely",
+        (Language::It, TextKey::TooltipQuitApp) => "Chiudi completamente Simple App Manager",
+
+        // UI scaling
+        (Language::En, TextKey::FieldUiScale) => "Interface Scale (%)",
+        (Language::It, TextKey::FieldUiScale) => "Scala Interfaccia (%)",
+        (Language::En, TextKey::UiScaleHint) => "Adjust text and control size between 80% and 160% (Ctrl+Plus / Ctrl+Minus / Ctrl+0).",
+        (Language::It, TextKey::UiScaleHint) => "Regola la dimensione di testi e controlli tra 80% e 160% (Ctrl+Più / Ctrl+Meno / Ctrl+0).",
+        (Language::En, TextKey::BtnResetZoom) => "Reset 100%",
+        (Language::It, TextKey::BtnResetZoom) => "Ripristina 100%",
+
+        // Pip apps
+        (Language::En, TextKey::FilterPip) => "Python / Pip",
+        (Language::It, TextKey::FilterPip) => "Python / Pip",
+        (Language::En, TextKey::TabAddJsOrPip) => "+ Add JS / Pip",
+        (Language::It, TextKey::TabAddJsOrPip) => "+ Aggiungi JS / Pip",
+        (Language::En, TextKey::AddModeJs) => "JS Runner (npx / bunx / pnpx)",
+        (Language::It, TextKey::AddModeJs) => "Runner JS (npx / bunx / pnpx)",
+        (Language::En, TextKey::AddModePip) => "Python / Pip App",
+        (Language::It, TextKey::AddModePip) => "App Python / Pip",
+        (Language::En, TextKey::PipPackageLabel) => "Package Name",
+        (Language::It, TextKey::PipPackageLabel) => "Nome Pacchetto",
+        (Language::En, TextKey::PipExecutableLabel) => "Executable Path",
+        (Language::It, TextKey::PipExecutableLabel) => "Percorso Eseguibile",
+        (Language::En, TextKey::PipInstallerLabel) => "Installer / Environment",
+        (Language::It, TextKey::PipInstallerLabel) => "Installer / Ambiente",
+        (Language::En, TextKey::BtnAddPipApp) => "Add Python App",
+        (Language::It, TextKey::BtnAddPipApp) => "Aggiungi App Python",
+        (Language::En, TextKey::ErrPipPackageOrExecRequired) => "Please enter a Python package name or select an executable path.",
+        (Language::It, TextKey::ErrPipPackageOrExecRequired) => "Inserisci un nome di pacchetto Python o seleziona un percorso eseguibile.",
+        (Language::En, TextKey::PipEmptyHint) => "No Python/pip apps detected yet. Install a CLI/web tool with pipx, uv tool, or pip, or add extra bin folders in Settings.",
+        (Language::It, TextKey::PipEmptyHint) => "Nessuna app Python/pip rilevata. Installa uno strumento con pipx, uv tool o pip, oppure aggiungi cartelle bin extra nelle Impostazioni.",
+        (Language::En, TextKey::PipDetectedListHeading) => "Detected Python Executables",
+        (Language::It, TextKey::PipDetectedListHeading) => "Eseguibili Python Rilevati",
+        (Language::En, TextKey::BtnUseDetectedPip) => "Use",
+        (Language::It, TextKey::BtnUseDetectedPip) => "Usa",
+        (Language::En, TextKey::SettingExtraPipDirs) => "Extra Python / Pip Bin Folders",
+        (Language::It, TextKey::SettingExtraPipDirs) => "Cartelle Bin Python / Pip Aggiuntive",
+
+        // Web icon URL & WebP/PNG fallback
+        (Language::En, TextKey::FieldIconUrlHint) => "Paste a local file path or an http(s):// image URL (.png, .jpg, .webp, .gif, .ico, .svg)",
+        (Language::It, TextKey::FieldIconUrlHint) => "Incolla un percorso locale o un URL immagine http(s):// (.png, .jpg, .webp, .gif, .ico, .svg)",
+        (Language::En, TextKey::BtnFetchIcon) => "Fetch Icon",
+        (Language::It, TextKey::BtnFetchIcon) => "Scarica Icona",
+        (Language::En, TextKey::IconFetchingStatus) => "Downloading icon...",
+        (Language::It, TextKey::IconFetchingStatus) => "Download icona in corso...",
+        (Language::En, TextKey::IconConvertedWebpNote) => "Converted to local WebP cache for fast rendering and small disk footprint.",
+        (Language::It, TextKey::IconConvertedWebpNote) => "Convertita in cache locale WebP per caricamento rapido e ingombro ridotto.",
+        (Language::En, TextKey::FieldLinuxPngFallback) => "Also write PNG copy for Linux launcher compatibility",
+        (Language::It, TextKey::FieldLinuxPngFallback) => "Genera anche una copia PNG per compatibilità launcher Linux",
+        (Language::En, TextKey::HintLinuxPngFallback) => "Enable this if your desktop menu or dock fails to display WebP icons.",
+        (Language::It, TextKey::HintLinuxPngFallback) => "Attiva questa opzione se il menu di sistema o la dock non mostra le icone WebP.",
+
+        // Environment & inline launcher field mini-explanations
+        (Language::En, TextKey::SectionEnvironment) => "Launch Environment",
+        (Language::It, TextKey::SectionEnvironment) => "Ambiente di Avvio",
+        (Language::En, TextKey::FieldCleanLibraryEnv) => "Sanitize inherited library variables (LD_LIBRARY_PATH, etc.)",
+        (Language::It, TextKey::FieldCleanLibraryEnv) => "Pulisci le variabili di libreria ereditate (LD_LIBRARY_PATH, ecc.)",
+        (Language::En, TextKey::HintCleanLibraryEnv) => "Prevents library conflicts when launching bundled apps (recommended on for AppImages).",
+        (Language::It, TextKey::HintCleanLibraryEnv) => "Evita conflitti di librerie all'avvio di app autonome (consigliato per gli AppImage).",
+        (Language::En, TextKey::FieldCustomEnvVars) => "Custom Environment Variables (one KEY=VALUE per line)",
+        (Language::It, TextKey::FieldCustomEnvVars) => "Variabili d'Ambiente Personalizzate (una CHIAVE=VALORE per riga)",
+        (Language::En, TextKey::HintCustomEnvVars) => "Optional overrides passed to this app only, e.g. PORT=8080 or NO_COLOR=1.",
+        (Language::It, TextKey::HintCustomEnvVars) => "Override opzionali passati solo a questa app, es. PORT=8080 o NO_COLOR=1.",
+        (Language::En, TextKey::HintDisplayName) => "Label shown in My Apps, the system tray, and OS application menus.",
+        (Language::It, TextKey::HintDisplayName) => "Etichetta mostrata in Le Mie App, nella tray e nel menu applicazioni.",
+        (Language::En, TextKey::HintDescription) => "Short summary displayed under the app title and in desktop menu tooltips.",
+        (Language::It, TextKey::HintDescription) => "Breve riepilogo mostrato sotto il titolo e nei suggerimenti del menu.",
+        (Language::En, TextKey::HintCategories) => "Comma-separated freedesktop menu categories (e.g. Utility, Development).",
+        (Language::It, TextKey::HintCategories) => "Categorie del menu separate da virgola (es. Utility, Development).",
+        (Language::En, TextKey::HintExtraArgs) => "Additional command-line flags appended on every launch (shell-quoted).",
+        (Language::It, TextKey::HintExtraArgs) => "Argomenti aggiuntivi passati a ogni avvio (sintassi shell).",
+        (Language::En, TextKey::HintWorkingDir) => "Folder the process starts inside. Leave empty to use the default directory.",
+        (Language::It, TextKey::HintWorkingDir) => "Cartella in cui si avvia il processo. Lascia vuoto per quella predefinita.",
+        (Language::En, TextKey::HintCustomIcon) => "Local image path or web URL used for the app card and desktop launcher.",
+        (Language::It, TextKey::HintCustomIcon) => "Percorso immagine locale o URL web per la scheda app e il launcher.",
+        (Language::En, TextKey::HintCustomPort) => "Port checked to detect a running local web UI if auto-detection misses it.",
+        (Language::It, TextKey::HintCustomPort) => "Porta controllata per rilevare la Web UI locale se non trovata automaticamente.",
+        (Language::En, TextKey::HintTargetUrl) => "Full URL or path suffix opened when clicking Open in Browser.",
+        (Language::It, TextKey::HintTargetUrl) => "URL completo o percorso aperto cliccando Apri nel browser.",
+        (Language::En, TextKey::HintVersionSpec) => "Choose cached/default, always @latest, or a pinned npm package version.",
+        (Language::It, TextKey::HintVersionSpec) => "Scegli versione in cache, sempre @latest o una versione npm fissata.",
+        (Language::En, TextKey::HintUpdateUrl) => "Direct .AppImage download link or GitHub repo URL used by the Update button.",
+        (Language::It, TextKey::HintUpdateUrl) => "Link diretto .AppImage o URL repo GitHub usato dal pulsante Aggiorna.",
+        (Language::En, TextKey::HintTerminalMode) => "Opens the app inside your desktop terminal emulator for interactive CLI output.",
+        (Language::It, TextKey::HintTerminalMode) => "Apre l'app nell'emulatore di terminale per output CLI interattivo.",
     }
 }
 
@@ -913,8 +1065,8 @@ pub fn seq_completed_toast(lang: Language, name: &str) -> String {
 
 pub fn format_memory_mb(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 100.0 {
-        format!("{mb:.0} MB")
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
     } else {
         format!("{mb:.1} MB")
     }
@@ -1000,6 +1152,50 @@ mod tests {
             TextKey::QuickListFilterSequences,
             TextKey::QuickListBtnOpen,
             TextKey::QuickListFooterHint,
+            TextKey::BtnMinimizeToTray,
+            TextKey::BtnMinimizeWindow,
+            TextKey::BtnQuitApp,
+            TextKey::TooltipMinimizeToTray,
+            TextKey::TooltipMinimizeWindow,
+            TextKey::TooltipQuitApp,
+            TextKey::FieldUiScale,
+            TextKey::UiScaleHint,
+            TextKey::BtnResetZoom,
+            TextKey::FilterPip,
+            TextKey::TabAddJsOrPip,
+            TextKey::AddModeJs,
+            TextKey::AddModePip,
+            TextKey::PipPackageLabel,
+            TextKey::PipExecutableLabel,
+            TextKey::PipInstallerLabel,
+            TextKey::BtnAddPipApp,
+            TextKey::ErrPipPackageOrExecRequired,
+            TextKey::PipEmptyHint,
+            TextKey::PipDetectedListHeading,
+            TextKey::BtnUseDetectedPip,
+            TextKey::SettingExtraPipDirs,
+            TextKey::FieldIconUrlHint,
+            TextKey::BtnFetchIcon,
+            TextKey::IconFetchingStatus,
+            TextKey::IconConvertedWebpNote,
+            TextKey::FieldLinuxPngFallback,
+            TextKey::HintLinuxPngFallback,
+            TextKey::SectionEnvironment,
+            TextKey::FieldCleanLibraryEnv,
+            TextKey::HintCleanLibraryEnv,
+            TextKey::FieldCustomEnvVars,
+            TextKey::HintCustomEnvVars,
+            TextKey::HintDisplayName,
+            TextKey::HintDescription,
+            TextKey::HintCategories,
+            TextKey::HintExtraArgs,
+            TextKey::HintWorkingDir,
+            TextKey::HintCustomIcon,
+            TextKey::HintCustomPort,
+            TextKey::HintTargetUrl,
+            TextKey::HintVersionSpec,
+            TextKey::HintUpdateUrl,
+            TextKey::HintTerminalMode,
         ];
         for key in keys {
             assert!(!t(Language::En, key).is_empty());
@@ -1013,5 +1209,13 @@ mod tests {
             t(Language::En, TextKey::BtnLaunch),
             t(Language::It, TextKey::BtnLaunch)
         );
+    }
+
+    #[test]
+    fn formats_memory_in_mb_and_gb() {
+        assert_eq!(format_memory_mb(512 * 1024 * 1024), "512.0 MB");
+        assert_eq!(format_memory_mb(1024 * 1024 * 1024), "1.00 GB");
+        assert_eq!(format_memory_mb(1536 * 1024 * 1024), "1.50 GB");
+        assert_eq!(format_memory_mb(100 * 1024 * 1024 + 512 * 1024), "100.5 MB");
     }
 }
