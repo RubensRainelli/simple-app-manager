@@ -2,9 +2,16 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      force_all:
+        description: "Rebuild and re-upload all OS assets even if already present"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -13,8 +20,101 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  resolve-release:
+    name: Resolve Release Tag & Missing Assets
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      need_linux: ${{ steps.resolve.outputs.need_linux }}
+      need_windows: ${{ steps.resolve.outputs.need_windows }}
+      need_macos: ${{ steps.resolve.outputs.need_macos }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify PEFL license files, Cargo metadata, and source headers
+        run: |
+          set -euo pipefail
+          for req in LICENSE LICENSE.it NOTICE.md NOTICE_IT.md; do
+            test -f "$req" || { echo "Missing required PEFL file: $req"; exit 1; }
+          done
+
+          grep -q "https://github.com/RubensRainelli/pefl-license-spec" LICENSE
+          grep -q "Rubens Rainelli" LICENSE
+          grep -q 'license = "LicenseRef-PEFL-1.0"' Cargo.toml
+          grep -q 'license-file = "LICENSE"' Cargo.toml
+
+          while IFS= read -r -d '' rsfile; do
+            if ! head -n 15 "$rsfile" | grep -q "Personal and Educational Free License"; then
+              echo "Missing PEFL v1.0 header in $rsfile"
+              exit 1
+            fi
+            if ! head -n 15 "$rsfile" | grep -q "Rubens Rainelli"; then
+              echo "Missing author attribution in $rsfile"
+              exit 1
+            fi
+          done < <(find src -name '*.rs' -print0)
+          echo "All PEFL v1.0 compliance checks passed."
+
+      - name: Resolve target release tag and missing OS assets
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          FORCE_ALL_INPUT: ${{ inputs.force_all || false }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
+            FORCE_ALL="true"
+          else
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+            if [[ -z "$VERSION" ]]; then
+              echo "Error: could not read version from Cargo.toml" >&2
+              exit 1
+            fi
+            TAG="v${VERSION}"
+            FORCE_ALL="$FORCE_ALL_INPUT"
+          fi
+
+          ASSETS="$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | tr -d '\r' || true)"
+          has_asset() {
+            printf '%s\n' "$ASSETS" | grep -Fxq "$1"
+          }
+
+          need_linux="false"
+          need_windows="false"
+          need_macos="false"
+
+          if [[ "$FORCE_ALL" == "true" ]]; then
+            need_linux="true"
+            need_windows="true"
+            need_macos="true"
+          else
+            if ! has_asset "SimpleAppManager-x86_64.AppImage" || ! has_asset "simple-app-manager-linux-x86_64.tar.gz"; then
+              need_linux="true"
+            fi
+            if ! has_asset "simple-app-manager-windows-x86_64.zip"; then
+              need_windows="true"
+            fi
+            if ! has_asset "SimpleAppManager-macos-universal.dmg" || ! has_asset "simple-app-manager-macos-universal.tar.gz"; then
+              need_macos="true"
+            fi
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "need_linux=${need_linux}" >> "$GITHUB_OUTPUT"
+          echo "need_windows=${need_windows}" >> "$GITHUB_OUTPUT"
+          echo "need_macos=${need_macos}" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release tag: ${TAG} (force_all=${FORCE_ALL})"
+          echo "Build targets -> linux=${need_linux}, windows=${need_windows}, macos=${need_macos}"
+
   build-linux:
     name: Build Linux x86_64 + AppImage
+    needs: resolve-release
+    if: needs.resolve-release.outputs.need_linux == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -29,9 +129,20 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --all-targets
 
       - name: Build release binary
         run: cargo build --release --locked || cargo build --release
@@ -104,8 +215,19 @@ jobs:
           name: SimpleAppManager-x86_64.AppImage
           path: SimpleAppManager-x86_64.AppImage
 
+      - name: Publish Linux assets incrementally to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p release-upload
+          cp simple-app-manager-linux-x86_64.tar.gz release-upload/
+          cp SimpleAppManager-x86_64.AppImage release-upload/
+          bash .github/scripts/publish-release-assets.sh "${{ needs.resolve-release.outputs.tag }}" "${{ github.sha }}" release-upload
+
   build-windows:
     name: Build Windows x86_64
+    needs: resolve-release
+    if: needs.resolve-release.outputs.need_windows == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -113,9 +235,17 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --all-targets
 
       - name: Build release binary
         run: cargo build --release --locked || cargo build --release
@@ -139,8 +269,19 @@ jobs:
           name: simple-app-manager-windows-x86_64
           path: simple-app-manager-windows-x86_64.zip
 
+      - name: Publish Windows assets incrementally to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p release-upload
+          cp simple-app-manager-windows-x86_64.zip release-upload/
+          bash .github/scripts/publish-release-assets.sh "${{ needs.resolve-release.outputs.tag }}" "${{ github.sha }}" release-upload
+
   build-macos:
     name: Build macOS Universal (Apple Silicon + Intel)
+    needs: resolve-release
+    if: needs.resolve-release.outputs.need_macos == 'true'
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -152,9 +293,16 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --all-targets
 
       - name: Build macOS Apple Silicon & Intel release binaries
         run: |
@@ -243,31 +391,25 @@ jobs:
           name: simple-app-manager-macos-universal
           path: simple-app-manager-macos-universal.tar.gz
 
-  publish-release:
-    name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-windows, build-macos]
+      - name: Publish macOS assets incrementally to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p release-upload
+          cp SimpleAppManager-macos-universal.dmg release-upload/
+          cp simple-app-manager-macos-universal.tar.gz release-upload/
+          bash .github/scripts/publish-release-assets.sh "${{ needs.resolve-release.outputs.tag }}" "${{ github.sha }}" release-upload
+
+  finalize-checksums:
+    name: Finalize SHA256SUMS.txt
+    needs: [resolve-release, build-linux, build-windows, build-macos]
+    if: always() && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
-      - name: Download release artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-          merge-multiple: true
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - name: Generate SHA256SUMS.txt
-        run: |
-          cd artifacts
-          sha256sum * > SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          generate_release_notes: true
-          files: |
-            artifacts/SimpleAppManager-x86_64.AppImage
-            artifacts/simple-app-manager-linux-x86_64.tar.gz
-            artifacts/simple-app-manager-windows-x86_64.zip
-            artifacts/SimpleAppManager-macos-universal.dmg
-            artifacts/simple-app-manager-macos-universal.tar.gz
-            artifacts/SHA256SUMS.txt
+      - name: Regenerate final SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/publish-release-assets.sh --checksums-only "${{ needs.resolve-release.outputs.tag }}"
