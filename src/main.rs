@@ -20,8 +20,10 @@
 
 use std::path::PathBuf;
 
+use simple_app_manager::daemon::UiWindowMode;
+#[cfg(target_os = "linux")]
 use simple_app_manager::daemon::{
-    run_linux_tray_daemon, try_activate_existing_daemon, DaemonRunOutcome, UiWindowMode,
+    run_linux_tray_daemon, try_activate_existing_daemon, DaemonRunOutcome,
 };
 use simple_app_manager::ui::{run_app, UiStartOptions};
 use simple_app_manager::updater::CURRENT_APP_VERSION;
