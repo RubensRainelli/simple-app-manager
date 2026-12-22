@@ -161,7 +161,7 @@ pub fn show_settings_view(
                 if let Some(appimage_path) = self_update.self_appimage_path {
                     ui.label(
                         RichText::new(format!(
-                            "✓ {}: {}",
+                            "● {}: {}",
                             t(lang, TextKey::SelfUpdateAppImageLabel),
                             appimage_path.display()
                         ))
@@ -456,7 +456,7 @@ pub fn show_settings_view(
                         if r.available {
                             ui.label(
                                 RichText::new(format!(
-                                    "✓ {} — {}",
+                                    "● {} — {}",
                                     r.kind.display_name(),
                                     t(lang, TextKey::RunnerReady)
                                 ))

@@ -853,6 +853,29 @@ pub fn resolve_linux_desktop_icon(
     icon_path.to_path_buf()
 }
 
+/// Rasterizes SVG bytes to an RGBA image targeting `target_size`×`target_size` (preserving aspect ratio).
+pub fn rasterize_svg_to_rgba(
+    svg_bytes: &[u8],
+    target_size: u32,
+) -> Result<image::RgbaImage, String> {
+    let color_img = egui_extras::image::load_svg_bytes_with_size(
+        svg_bytes,
+        Some(egui::SizeHint::Size(target_size, target_size)),
+    )
+    .map_err(|e| format!("Failed rasterizing SVG icon: {e}"))?;
+    let width = u32::try_from(color_img.size[0])
+        .map_err(|_| "Rasterized SVG width overflow".to_string())?;
+    let height = u32::try_from(color_img.size[1])
+        .map_err(|_| "Rasterized SVG height overflow".to_string())?;
+    let raw_rgba: Vec<u8> = color_img
+        .pixels
+        .iter()
+        .flat_map(|px| px.to_srgba_unmultiplied())
+        .collect();
+    image::RgbaImage::from_raw(width, height, raw_rgba)
+        .ok_or_else(|| "Rasterized SVG pixel buffer size mismatch".to_string())
+}
+
 /// Exports a companion Windows `.ico` (`sam-{slug}.ico`, max 256×256 square RGBA) for Start Menu `.lnk` shortcuts.
 pub fn export_windows_ico_companion(
     icon_path: &Path,
@@ -870,8 +893,17 @@ pub fn export_windows_ico_companion(
         .map_err(|e| format!("Failed creating icons dir {}: {e}", icons_dir.display()))?;
     let bytes = fs::read(icon_path)
         .map_err(|e| format!("Failed reading icon {}: {e}", icon_path.display()))?;
-    let img = image::load_from_memory(&bytes)
-        .map_err(|e| format!("Failed decoding icon for ICO export: {e}"))?;
+    let is_svg = icon_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        || looks_like_svg_bytes(&bytes);
+    let img = if is_svg {
+        image::DynamicImage::ImageRgba8(rasterize_svg_to_rgba(&bytes, 128)?)
+    } else {
+        image::load_from_memory(&bytes)
+            .map_err(|e| format!("Failed decoding icon for ICO export: {e}"))?
+    };
     let resized = if img.width() > 256 || img.height() > 256 {
         img.resize(256, 256, image::imageops::FilterType::Lanczos3)
     } else {
@@ -1129,7 +1161,10 @@ pub fn create_or_update_launcher(
                 .to_ascii_lowercase();
             if ext == "ico" {
                 Some(icon_path.clone())
-            } else if matches!(ext.as_str(), "webp" | "png" | "jpg" | "jpeg" | "gif") {
+            } else if matches!(
+                ext.as_str(),
+                "svg" | "webp" | "png" | "jpg" | "jpeg" | "gif"
+            ) {
                 export_windows_ico_companion(&icon_path, icons_dir, &slug).ok()
             } else {
                 None
@@ -1285,7 +1320,25 @@ pub(crate) fn prepare_macos_bundle_icon(
     }
 
     let base_png = tmp_dir.join("base.png");
-    let has_base_png = if icon_path
+    let icon_bytes = fs::read(icon_path).ok();
+    let is_svg = icon_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        || icon_bytes.as_deref().is_some_and(looks_like_svg_bytes);
+    let has_base_png = if is_svg {
+        if let Some(rgba) = icon_bytes
+            .as_deref()
+            .and_then(|bytes| rasterize_svg_to_rgba(bytes, 512).ok())
+        {
+            image::DynamicImage::ImageRgba8(rgba)
+                .save(&base_png)
+                .is_ok()
+        } else {
+            let (rgba, w, h) = crate::tray::generate_tray_icon_rgba();
+            image::save_buffer(&base_png, &rgba, w, h, image::ColorType::Rgba8).is_ok()
+        }
+    } else if icon_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("png"))
@@ -1294,7 +1347,7 @@ pub(crate) fn prepare_macos_bundle_icon(
     } else if let Ok(img) = image::open(icon_path) {
         img.save(&base_png).is_ok()
     } else {
-        // Fallback crisp raster icon for SVG-only icons
+        // Fallback crisp raster icon if decoding fails
         let (rgba, w, h) = crate::tray::generate_tray_icon_rgba();
         image::save_buffer(&base_png, &rgba, w, h, image::ColorType::Rgba8).is_ok()
     };
@@ -3127,5 +3180,34 @@ mod tests {
         assert!(is_http_url("HTTP://localhost:8080/logo.svg"));
         assert!(!is_http_url("/home/user/icon.png"));
         assert!(!is_http_url("ftp://example.com/icon.png"));
+    }
+
+    #[test]
+    fn rasterizes_svg_to_rgba_and_exports_windows_ico_companion() {
+        let dir = TempDir::new().unwrap();
+        let icons_dir = dir.path().join("icons");
+        fs::create_dir_all(&icons_dir).unwrap();
+
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect x="4" y="4" width="24" height="24" rx="4" fill="#2563eb"/></svg>"##;
+        let rgba = rasterize_svg_to_rgba(svg_bytes, 64).unwrap();
+        assert_eq!(rgba.width(), 64);
+        assert_eq!(rgba.height(), 64);
+        assert!(rgba.get_pixel(32, 32)[3] > 0);
+        assert_eq!(rgba.get_pixel(0, 0)[3], 0);
+
+        let svg_path = icons_dir.join("sam-vecico.svg");
+        fs::write(&svg_path, svg_bytes).unwrap();
+
+        let ico_path = export_windows_ico_companion(&svg_path, &icons_dir, "vecico").unwrap();
+        assert_eq!(ico_path, icons_dir.join("sam-vecico.ico"));
+        let ico_bytes = fs::read(&ico_path).unwrap();
+        assert!(ico_bytes.len() > 22);
+        assert_eq!(&ico_bytes[0..4], b"\x00\x00\x01\x00");
+
+        let mut app = sample_js_app();
+        app.linux_png_icon_fallback = true;
+        let resolved = resolve_linux_desktop_icon(&app, &svg_path, &icons_dir, "vecico");
+        assert_eq!(resolved, svg_path);
+        assert!(!icons_dir.join("sam-vecico.png").exists());
     }
 }

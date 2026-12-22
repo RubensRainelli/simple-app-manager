@@ -31,13 +31,13 @@ These directories are merged into an enriched `PATH` string (`build_enriched_pat
 ### Canonical `<name>.AppImage` Naming
 Managed AppImages placed in `~/Applications` via download, relocation from Downloads (`move_appimage_to_dir`), or managed launcher edits (`rename_managed_appimage_if_needed`) are normalized via `canonical_appimage_filename()` into clean `<name>.AppImage` filenames. Unrelated user files outside `~/Applications` are never silently renamed.
 
-### Web Icon Download, Lossless `.webp` Conversion & Companion Formats
+### Web Icon Download, SVG Preservation, Lossless `.webp` Conversion & Companion Formats
 - **Web URL icon fetch (`fetch_and_save_web_icon`):** Downloads remote HTTP(S) icons (capped at 8 MiB) from **+ Add JS / Pip**, **+ Add AppImage**, or **Edit Launcher**.
-- **Lossless `.webp` conversion (`ensure_webp_icon`):** Converts downloaded or existing raster icons (`.png`, `.jpg`, `.ico`, `.gif`, `.webp`) to lossless `.webp` inside the managed icon directory (also triggered when saving in **Edit Launcher**). SVG icons are preserved as vector assets.
-- **Platform compatibility outputs:**
-  - **Linux:** Uses `.webp` by default in `.desktop` entries; when `linux_png_icon_fallback` is toggled on, `resolve_linux_desktop_icon()` generates a companion `.png` copy for older menus/launchers that lack WebP support.
-  - **Windows:** `export_windows_ico_companion()` writes a companion `.ico` for `.lnk` shortcuts.
-  - **macOS:** Compiles `Contents/Resources/AppIcon.icns` via `sips` + `iconutil`.
+- **Native SVG preservation & lossless `.webp` conversion (`ensure_webp_icon`):** `.svg` icons are always preserved natively as vector assets for the SAM UI and Linux `.desktop` entries (even when `linux_png_icon_fallback` is enabled). Downloaded or existing raster icons (`.png`, `.jpg`, `.ico`, `.gif`, `.webp`) are converted to lossless `.webp` inside the managed icon directory (also triggered when saving in **Edit Launcher**).
+- **Platform compatibility outputs (`rasterize_svg_to_rgba` via `egui_extras`/`resvg`):**
+  - **Linux:** Uses `.svg` directly when available, otherwise `.webp` by default in `.desktop` entries; when `linux_png_icon_fallback` is toggled on, `resolve_linux_desktop_icon()` generates a companion `.png` copy only for raster icons (preserving `.svg` untouched).
+  - **Windows:** `export_windows_ico_companion()` writes a companion `.ico` for `.lnk` shortcuts, automatically rasterizing `.svg` sources to RGBA (`128×128`) via `egui_extras`/`resvg`.
+  - **macOS:** `prepare_macos_bundle_icon()` compiles `Contents/Resources/AppIcon.icns` via `sips` + `iconutil`, automatically rasterizing `.svg` sources to `512×512` PNG via `egui_extras`/`resvg`.
 
 ### Environment Sanitization (`apply_clean_env_to_command`)
 - Always strips inherited AppImage runtime mount variables (`APPIMAGE`, `APPDIR`, `OWD`, `ARGV0`) from child processes and generated wrappers so launching one app from inside Simple App Manager's AppImage never contaminates another app.

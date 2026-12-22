@@ -128,6 +128,8 @@ pub fn run_app(opts: UiStartOptions) -> eframe::Result<()> {
         depth_buffer: 0,
         stencil_buffer: 0,
         multisampling: 0,
+        dithering: false,
+        persist_window: false,
         ..Default::default()
     };
 
@@ -309,8 +311,8 @@ pub struct SimpleAppManagerApp {
     running_sequences: HashMap<String, String>,
     updating_app_ids: HashSet<String>,
 
-    process_manager: Arc<Mutex<ProcessManager>>,
-    poller_wake: Arc<(Mutex<PollerWake>, Condvar)>,
+    process_manager: Option<Arc<Mutex<ProcessManager>>>,
+    poller_wake: Option<Arc<(Mutex<PollerWake>, Condvar)>>,
 
     launcher_paths: LauncherPaths,
     icon_cache: AppIconCache,
@@ -360,6 +362,24 @@ pub struct SimpleAppManagerApp {
     self_update_banner_dismissed: bool,
 }
 
+fn configure_compact_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.remove("NotoEmoji-Regular");
+    fonts.font_data.remove("emoji-icon-font");
+    for family_fonts in fonts.families.values_mut() {
+        family_fonts.retain(|name| name != "NotoEmoji-Regular" && name != "emoji-icon-font");
+    }
+    fonts.families.insert(
+        egui::FontFamily::Proportional,
+        vec!["Ubuntu-Light".to_owned(), "Hack".to_owned()],
+    );
+    fonts.families.insert(
+        egui::FontFamily::Monospace,
+        vec!["Hack".to_owned(), "Ubuntu-Light".to_owned()],
+    );
+    ctx.set_fonts(fonts);
+}
+
 impl SimpleAppManagerApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -385,19 +405,25 @@ impl SimpleAppManagerApp {
         let enriched_init = build_enriched_path();
         let cli_statuses = verify_all_cli_apps(&apps, &enriched_init);
         let launcher_paths = LauncherPaths::system_default(storage.pid_dir().to_path_buf());
-        let process_manager = Arc::new(Mutex::new(ProcessManager::new(
-            storage.pid_dir().to_path_buf(),
-        )));
-        let poller_wake = Arc::new((
-            Mutex::new(PollerWake {
-                apps: apps.clone(),
-                visible: true,
-                fast_until: Some(Instant::now() + Duration::from_secs(6)),
-                wake_now: true,
-                stop: false,
-            }),
-            Condvar::new(),
-        ));
+        let (process_manager, poller_wake) = if daemon_client.is_some() {
+            (None, None)
+        } else {
+            (
+                Some(Arc::new(Mutex::new(ProcessManager::new(
+                    storage.pid_dir().to_path_buf(),
+                )))),
+                Some(Arc::new((
+                    Mutex::new(PollerWake {
+                        apps: apps.clone(),
+                        visible: true,
+                        fast_until: Some(Instant::now() + Duration::from_secs(6)),
+                        wake_now: true,
+                        stop: false,
+                    }),
+                    Condvar::new(),
+                ))),
+            )
+        };
 
         let (bg_tx, bg_rx) = mpsc::channel();
         let default_appimage_dir = default_appimage_folders()
@@ -467,6 +493,7 @@ impl SimpleAppManagerApp {
             self_update_banner_dismissed: false,
         };
 
+        configure_compact_fonts(&cc.egui_ctx);
         app.apply_theme(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(clamped_zoom as f32 / 100.0);
         app.start_background_scan(&cc.egui_ctx);
@@ -554,24 +581,31 @@ impl SimpleAppManagerApp {
     }
 
     fn sync_poller_apps(&self) {
-        let (lock, _) = &*self.poller_wake;
-        if let Ok(mut guard) = lock.lock() {
-            guard.apps = self.apps.clone();
+        if let Some(poller_wake) = &self.poller_wake {
+            let (lock, _) = &**poller_wake;
+            if let Ok(mut guard) = lock.lock() {
+                guard.apps = self.apps.clone();
+            }
         }
     }
 
     fn bump_fast_poll(&self) {
-        let (lock, cvar) = &*self.poller_wake;
-        if let Ok(mut guard) = lock.lock() {
-            guard.fast_until = Some(Instant::now() + Duration::from_secs(15));
-            guard.wake_now = true;
-            cvar.notify_all();
+        if let Some(poller_wake) = &self.poller_wake {
+            let (lock, cvar) = &**poller_wake;
+            if let Ok(mut guard) = lock.lock() {
+                guard.fast_until = Some(Instant::now() + Duration::from_secs(15));
+                guard.wake_now = true;
+                cvar.notify_all();
+            }
         }
     }
 
     fn start_process_poller(&self, ctx: &egui::Context) {
-        let pm = Arc::clone(&self.process_manager);
-        let poller_wake = Arc::clone(&self.poller_wake);
+        let (Some(pm), Some(poller_wake)) = (&self.process_manager, &self.poller_wake) else {
+            return;
+        };
+        let pm = Arc::clone(pm);
+        let poller_wake = Arc::clone(poller_wake);
         let tx = self.bg_tx.clone();
         let ctx_clone = ctx.clone();
         let base_interval_ms = self.config.poll_interval_ms.max(1500);
@@ -666,11 +700,13 @@ impl SimpleAppManagerApp {
             let _ = client.send(&DaemonRequest::RequestSnapshot);
             return;
         }
-        let (lock, cvar) = &*self.poller_wake;
-        if let Ok(mut guard) = lock.lock() {
-            guard.apps = self.apps.clone();
-            guard.wake_now = true;
-            cvar.notify_all();
+        if let Some(poller_wake) = &self.poller_wake {
+            let (lock, cvar) = &**poller_wake;
+            if let Ok(mut guard) = lock.lock() {
+                guard.apps = self.apps.clone();
+                guard.wake_now = true;
+                cvar.notify_all();
+            }
         }
     }
 
@@ -734,8 +770,8 @@ impl SimpleAppManagerApp {
     fn quit_app(&mut self, ctx: &egui::Context) {
         self.save_all_state();
         self.quitting_for_real = true;
-        {
-            let (lock, cvar) = &*self.poller_wake;
+        if let Some(poller_wake) = &self.poller_wake {
+            let (lock, cvar) = &**poller_wake;
             if let Ok(mut guard) = lock.lock() {
                 guard.stop = true;
                 guard.wake_now = true;
@@ -767,10 +803,14 @@ impl SimpleAppManagerApp {
             return;
         }
         let enriched = build_enriched_path();
-        let res = if let Ok(mut guard) = self.process_manager.lock() {
-            guard.launch_app(&app, &enriched, &self.runners)
+        let res = if let Some(pm) = &self.process_manager {
+            if let Ok(mut guard) = pm.lock() {
+                guard.launch_app(&app, &enriched, &self.runners)
+            } else {
+                Err("Process manager lock unavailable".to_string())
+            }
         } else {
-            Err("Process manager lock unavailable".to_string())
+            Err("Process manager unavailable".to_string())
         };
 
         match res {
@@ -809,14 +849,18 @@ impl SimpleAppManagerApp {
             return;
         }
 
-        let res = if let Ok(mut guard) = self.process_manager.lock() {
-            if force {
-                guard.force_kill_app(&app, &state)
+        let res = if let Some(pm) = &self.process_manager {
+            if let Ok(mut guard) = pm.lock() {
+                if force {
+                    guard.force_kill_app(&app, &state)
+                } else {
+                    guard.stop_app(&app, &state)
+                }
             } else {
-                guard.stop_app(&app, &state)
+                Err("Process manager lock unavailable".to_string())
             }
         } else {
-            Err("Process manager lock unavailable".to_string())
+            Err("Process manager unavailable".to_string())
         };
 
         match res {
@@ -858,6 +902,10 @@ impl SimpleAppManagerApp {
             }
             return;
         }
+        let Some(pm) = &self.process_manager else {
+            self.set_toast("Process manager unavailable".to_string(), ToastLevel::Error);
+            return;
+        };
         let total = seq.steps.len().max(1);
         self.running_sequences.insert(
             seq.id.clone(),
@@ -865,7 +913,7 @@ impl SimpleAppManagerApp {
         );
         let apps = self.apps.clone();
         let runners = self.runners.clone();
-        let pm = Arc::clone(&self.process_manager);
+        let pm = Arc::clone(pm);
         let enriched = build_enriched_path();
         let tx = self.bg_tx.clone();
         let ctx_clone = ctx.clone();
@@ -1616,8 +1664,8 @@ impl SimpleAppManagerApp {
 
     fn on_window_hidden_to_tray(&mut self) {
         self.window_visible = false;
-        {
-            let (lock, cvar) = &*self.poller_wake;
+        if let Some(poller_wake) = &self.poller_wake {
+            let (lock, cvar) = &**poller_wake;
             if let Ok(mut guard) = lock.lock() {
                 guard.visible = false;
                 cvar.notify_all();
@@ -1628,8 +1676,10 @@ impl SimpleAppManagerApp {
             self.system_desktop_apps = None;
         }
         if self.running_states.is_empty() {
-            if let Ok(mut guard) = self.process_manager.lock() {
-                guard.clear_cached_system();
+            if let Some(pm) = &self.process_manager {
+                if let Ok(mut guard) = pm.lock() {
+                    guard.clear_cached_system();
+                }
             }
         }
         trim_process_heap();
@@ -1637,8 +1687,8 @@ impl SimpleAppManagerApp {
 
     fn on_window_shown(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
-        {
-            let (lock, cvar) = &*self.poller_wake;
+        if let Some(poller_wake) = &self.poller_wake {
+            let (lock, cvar) = &**poller_wake;
             if let Ok(mut guard) = lock.lock() {
                 guard.visible = true;
                 guard.fast_until = Some(Instant::now() + Duration::from_secs(15));
@@ -2543,9 +2593,9 @@ impl SimpleAppManagerApp {
                                                 if let Some(url) = &st.primary_url {
                                                     if ui
                                                         .button(
-                                                            RichText::new(format!(
-                                                                "🌐 {}",
-                                                                t(lang, TextKey::BtnOpenBrowser)
+                                                            RichText::new(t(
+                                                                lang,
+                                                                TextKey::BtnOpenBrowser,
                                                             ))
                                                             .strong(),
                                                         )

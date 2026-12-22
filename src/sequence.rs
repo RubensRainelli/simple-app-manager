@@ -712,6 +712,25 @@ pub fn create_or_update_sequence_launcher(
         let vbs_body = render_windows_vbs(&cmd_path);
         atomic_write(&vbs_path, vbs_body.as_bytes())?;
 
+        let win_icon_path = {
+            let ext = icon_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "ico" {
+                Some(icon_path.clone())
+            } else if matches!(
+                ext.as_str(),
+                "svg" | "webp" | "png" | "jpg" | "jpeg" | "gif"
+            ) {
+                crate::launcher::export_windows_ico_companion(&icon_path, icons_dir, &full_slug)
+                    .ok()
+            } else {
+                None
+            }
+        };
+
         let wscript = PathBuf::from(r"C:\Windows\System32\wscript.exe");
         let args = format!("//B //Nologo \"{}\"", vbs_path.to_string_lossy());
         create_windows_shortcut_file(
@@ -719,7 +738,7 @@ pub fn create_or_update_sequence_launcher(
             &args,
             None,
             &seq.description,
-            Some(&icon_path),
+            win_icon_path.as_deref(),
             &lnk_path,
         )?;
 

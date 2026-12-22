@@ -45,6 +45,8 @@ pub fn accent_color_for_app(kind: &AppKind) -> Color32 {
     }
 }
 
+const MAX_CACHED_ICONS: usize = 64;
+
 /// Lightweight in-memory texture cache for raster and SVG icons loaded from disk.
 #[derive(Default)]
 pub struct AppIconCache {
@@ -66,6 +68,9 @@ impl AppIconCache {
             return None;
         }
         if !self.textures.contains_key(path) {
+            if self.textures.len() >= MAX_CACHED_ICONS {
+                self.textures.clear();
+            }
             let loaded = load_icon_texture(ctx, path);
             self.textures.insert(path.to_path_buf(), loaded);
         }

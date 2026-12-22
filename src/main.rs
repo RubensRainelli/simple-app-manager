@@ -29,6 +29,13 @@ use simple_app_manager::ui::{run_app, UiStartOptions};
 use simple_app_manager::updater::CURRENT_APP_VERSION;
 
 fn main() -> eframe::Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(

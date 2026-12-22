@@ -942,6 +942,10 @@ impl ProcessManager {
             );
         }
 
+        if running_states.is_empty() {
+            self.clear_cached_system();
+            trim_process_heap();
+        }
         running_states
     }
 
@@ -1107,7 +1111,7 @@ impl ProcessManager {
             still_alive = true;
         }
 
-        if force {
+        let result = if force {
             self.clear_app_tracking(app);
             if signaled_any || !still_alive {
                 Ok(())
@@ -1126,7 +1130,12 @@ impl ProcessManager {
                 "'{}' is still running after SIGTERM; use Force Kill to terminate it.",
                 app.name
             ))
+        };
+        if self.tracked_pids.is_empty() {
+            self.clear_cached_system();
+            trim_process_heap();
         }
+        result
     }
 }
 

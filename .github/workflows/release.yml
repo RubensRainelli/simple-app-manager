@@ -15,6 +15,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -215,6 +217,13 @@ jobs:
           name: SimpleAppManager-x86_64.AppImage
           path: SimpleAppManager-x86_64.AppImage
 
+      - name: Attest Linux release artifacts (OIDC)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            simple-app-manager-linux-x86_64.tar.gz
+            SimpleAppManager-x86_64.AppImage
+
       - name: Publish Linux assets incrementally to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -359,6 +368,13 @@ jobs:
           name: windows-setup
           path: dist/SimpleAppManager-windows-x86_64-setup.exe
 
+      - name: Attest Windows release artifacts (OIDC)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            simple-app-manager-windows-x86_64.zip
+            dist/SimpleAppManager-windows-x86_64-setup.exe
+
       - name: Publish Windows assets incrementally to GitHub Release
         shell: bash
         env:
@@ -481,6 +497,13 @@ jobs:
         with:
           name: simple-app-manager-macos-universal
           path: simple-app-manager-macos-universal.tar.gz
+
+      - name: Attest macOS release artifacts (OIDC)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            SimpleAppManager-macos-universal.dmg
+            simple-app-manager-macos-universal.tar.gz
 
       - name: Publish macOS assets incrementally to GitHub Release
         env:

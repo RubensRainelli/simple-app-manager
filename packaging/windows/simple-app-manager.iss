@@ -5,7 +5,7 @@
 ; Inno Setup 6 script for Simple App Manager (Windows x86_64).
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.3.1"
 #endif
 
 [Setup]

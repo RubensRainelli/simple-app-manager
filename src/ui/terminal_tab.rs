@@ -356,7 +356,7 @@ fn show_cli_programs_subtab(
                         if chk.available {
                             ui.label(
                                 RichText::new(format!(
-                                    "✓ {}: {}",
+                                    "● {}: {}",
                                     t(lang, TextKey::CliStatusAvailable),
                                     chk.detail
                                 ))
@@ -753,11 +753,8 @@ fn show_cli_programs_subtab(
                                     if let Some(url) = &st.primary_url {
                                         if ui
                                             .button(
-                                                RichText::new(format!(
-                                                    "🌐 {}",
-                                                    t(lang, TextKey::BtnOpenBrowser)
-                                                ))
-                                                .strong(),
+                                                RichText::new(t(lang, TextKey::BtnOpenBrowser))
+                                                    .strong(),
                                             )
                                             .clicked()
                                         {
