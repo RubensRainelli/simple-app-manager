@@ -95,7 +95,7 @@ jobs:
             if ! has_asset "SimpleAppManager-x86_64.AppImage" || ! has_asset "simple-app-manager-linux-x86_64.tar.gz"; then
               need_linux="true"
             fi
-            if ! has_asset "simple-app-manager-windows-x86_64.zip"; then
+            if ! has_asset "simple-app-manager-windows-x86_64.zip" || ! has_asset "SimpleAppManager-windows-x86_64-setup.exe"; then
               need_windows="true"
             fi
             if ! has_asset "SimpleAppManager-macos-universal.dmg" || ! has_asset "simple-app-manager-macos-universal.tar.gz"; then
@@ -254,20 +254,110 @@ jobs:
         shell: pwsh
         run: .\target\release\simple-app-manager.exe --version
 
+      - name: Sign Windows executable (optional, when PFX secrets are configured)
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_PASSWORD)) {
+            Write-Host "Notice: WINDOWS_PFX_BASE64 / WINDOWS_PFX_PASSWORD not configured; continuing with unsigned executable."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "cert.pfx"
+          try {
+            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              throw "signtool.exe (x64) not found under Windows Kits\10\bin."
+            }
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64.Trim()))
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "target\release\simple-app-manager.exe"
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for executable with exit code $LASTEXITCODE" }
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
       - name: Package Windows zip (with mandatory PEFL license files)
         shell: pwsh
         run: |
           $stage = "dist/simple-app-manager-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/release/simple-app-manager.exe" $stage
-          Copy-Item "LICENSE", "LICENSE.it", "NOTICE.md", "NOTICE_IT.md", "README.md" $stage
+          Copy-Item "LICENSE", "LICENSE.it", "NOTICE.md", "NOTICE_IT.md", "PRIVACY.md", "README.md" $stage
           Compress-Archive -Path "$stage/*" -DestinationPath "simple-app-manager-windows-x86_64.zip" -Force
 
-      - name: Upload Windows artifact
+      - name: Compile Inno Setup 6 installer
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.resolve-release.outputs.tag }}"
+          $ver = $tag.TrimStart('v')
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            Write-Host "Inno Setup 6 not found; installing via Chocolatey..."
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup 6" }
+            $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+            if (-not $iscc) {
+              $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            }
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after installation attempt."
+          }
+          Write-Host "Using Inno Setup compiler: $iscc"
+          & $iscc "/DAppVersion=$ver" "packaging\windows\simple-app-manager.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path "dist\SimpleAppManager-windows-x86_64-setup.exe")) {
+            throw "Expected installer dist\SimpleAppManager-windows-x86_64-setup.exe was not produced."
+          }
+
+      - name: Sign Windows setup installer (optional, when PFX secrets are configured)
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_PASSWORD)) {
+            Write-Host "Notice: WINDOWS_PFX_BASE64 / WINDOWS_PFX_PASSWORD not configured; continuing with unsigned installer."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "cert.pfx"
+          try {
+            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              throw "signtool.exe (x64) not found under Windows Kits\10\bin."
+            }
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64.Trim()))
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\SimpleAppManager-windows-x86_64-setup.exe"
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for installer with exit code $LASTEXITCODE" }
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
+      - name: Upload Windows zip artifact
         uses: actions/upload-artifact@v7
         with:
-          name: simple-app-manager-windows-x86_64
+          name: windows-zip
           path: simple-app-manager-windows-x86_64.zip
+
+      - name: Upload Windows setup installer artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-setup
+          path: dist/SimpleAppManager-windows-x86_64-setup.exe
 
       - name: Publish Windows assets incrementally to GitHub Release
         shell: bash
@@ -276,6 +366,7 @@ jobs:
         run: |
           mkdir -p release-upload
           cp simple-app-manager-windows-x86_64.zip release-upload/
+          cp dist/SimpleAppManager-windows-x86_64-setup.exe release-upload/
           bash .github/scripts/publish-release-assets.sh "${{ needs.resolve-release.outputs.tag }}" "${{ github.sha }}" release-upload
 
   build-macos:
@@ -399,6 +490,119 @@ jobs:
           cp SimpleAppManager-macos-universal.dmg release-upload/
           cp simple-app-manager-macos-universal.tar.gz release-upload/
           bash .github/scripts/publish-release-assets.sh "${{ needs.resolve-release.outputs.tag }}" "${{ github.sha }}" release-upload
+
+  publish-winget:
+    name: Generate & Publish WinGet Manifests
+    needs: [resolve-release, build-windows]
+    if: needs.build-windows.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download Windows setup installer artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-setup
+          path: winget-dl
+
+      - name: Generate WinGet 1.28.0 manifests
+        env:
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          INSTALLER="winget-dl/SimpleAppManager-windows-x86_64-setup.exe"
+          test -f "$INSTALLER" || { echo "Error: installer not found at $INSTALLER" >&2; exit 1; }
+          VERSION="${TAG#v}"
+          SHA256="$(sha256sum "$INSTALLER" | awk '{print toupper($1)}')"
+          INSTALLER_URL="https://github.com/${REPO}/releases/download/${TAG}/SimpleAppManager-windows-x86_64-setup.exe"
+          echo "Generating WinGet manifests for RubensRainelli.SimpleAppManager ${VERSION}"
+          echo "Installer URL: ${INSTALLER_URL}"
+          echo "Installer SHA256: ${SHA256}"
+          bash .github/scripts/generate-winget-manifests.sh "$VERSION" "$INSTALLER_URL" "$SHA256" winget-out
+          ls -la "winget-out/manifests/r/RubensRainelli/SimpleAppManager/${VERSION}"
+
+      - name: Upload WinGet manifests artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: winget-manifests
+          path: winget-out
+
+      - name: Submit or update WinGet PR (when WINGET_GITHUB_TOKEN is set)
+        env:
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          WINGET_TOKEN: ${{ secrets.WINGET_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          PKG_ID="RubensRainelli.SimpleAppManager"
+          MANIFEST_REL="manifests/r/RubensRainelli/SimpleAppManager/${VERSION}"
+
+          if [[ -z "${WINGET_TOKEN}" ]]; then
+            echo "Notice: WINGET_GITHUB_TOKEN secret is not configured. Skipping automatic PR submission to microsoft/winget-pkgs."
+            echo "Manifests were generated and uploaded as the 'winget-manifests' workflow artifact."
+            {
+              echo "### WinGet Manifests Generated (${PKG_ID} ${VERSION})"
+              echo ""
+              echo "- Generated manifests are attached as the \`winget-manifests\` artifact."
+              echo "- \`WINGET_GITHUB_TOKEN\` is not set, so automatic PR submission to \`microsoft/winget-pkgs\` was skipped."
+              echo "- To enable automatic WinGet PRs, fork \`microsoft/winget-pkgs\` to \`RubensRainelli/winget-pkgs\` and add a fine-grained/classic PAT as the \`WINGET_GITHUB_TOKEN\` repository secret (with \`public_repo\` / PR + contents permissions on the fork)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          export GH_TOKEN="$WINGET_TOKEN"
+
+          # Skip if this exact version is already merged in microsoft/winget-pkgs.
+          if gh api "repos/microsoft/winget-pkgs/contents/${MANIFEST_REL}" >/dev/null 2>&1; then
+            echo "Manifest ${MANIFEST_REL} already exists in microsoft/winget-pkgs; skipping PR creation."
+            exit 0
+          fi
+
+          # Skip if an open PR already exists for this package version.
+          OPEN_PR="$(gh pr list --repo microsoft/winget-pkgs --state open --search "${PKG_ID} ${VERSION} in:title" --json number,url --jq '.[0].url // empty')"
+          if [[ -n "$OPEN_PR" ]]; then
+            echo "An open PR already exists for ${PKG_ID} ${VERSION}: ${OPEN_PR}; skipping."
+            exit 0
+          fi
+
+          # Detect whether this is a new package or a new version of an existing package.
+          if gh api "repos/microsoft/winget-pkgs/contents/manifests/r/RubensRainelli/SimpleAppManager" >/dev/null 2>&1; then
+            PR_TITLE="New version: ${PKG_ID} version ${VERSION}"
+          else
+            PR_TITLE="New package: ${PKG_ID} version ${VERSION}"
+          fi
+
+          # Sync fork master with upstream microsoft/winget-pkgs:master.
+          gh api -X POST repos/RubensRainelli/winget-pkgs/merge-upstream -f branch=master >/dev/null
+
+          # Clone fork shallow and prepare manifest branch.
+          rm -rf winget-pkgs-work
+          git clone --depth 1 --branch master "https://x-access-token:${GH_TOKEN}@github.com/RubensRainelli/winget-pkgs.git" winget-pkgs-work
+          cd winget-pkgs-work
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          BRANCH="simple-app-manager-${VERSION}"
+          git checkout -B "$BRANCH"
+          mkdir -p "$MANIFEST_REL"
+          cp -r "../winget-out/${MANIFEST_REL}/." "$MANIFEST_REL/"
+          git add "$MANIFEST_REL"
+          if git diff --cached --quiet; then
+            echo "No manifest changes to commit; skipping push and PR creation."
+            exit 0
+          fi
+
+          git commit -m "$PR_TITLE"
+          git push --force-with-lease origin "$BRANCH"
+
+          gh pr create \
+            --repo microsoft/winget-pkgs \
+            --base master \
+            --head "RubensRainelli:${BRANCH}" \
+            --title "$PR_TITLE" \
+            --body "Automated submission for \`${PKG_ID}\` version \`${VERSION}\` generated from release [${TAG}](https://github.com/RubensRainelli/simple-app-manager/releases/tag/${TAG})."
 
   finalize-checksums:
     name: Finalize SHA256SUMS.txt

@@ -40,7 +40,7 @@ Built **100% in Rust** (no Electron, no Tauri, no WebView bloat), with an interf
 2. Download the package for your computer:
    - **Linux (x86_64 AppImage — single-file app):** `SimpleAppManager-x86_64.AppImage` (`chmod +x SimpleAppManager-x86_64.AppImage` and run!)
    - **Linux (x86_64 portable archive):** `simple-app-manager-linux-x86_64.tar.gz`
-   - **Windows (x86_64):** `simple-app-manager-windows-x86_64.zip`
+   - **Windows (x86_64 installer — recommended):** `SimpleAppManager-windows-x86_64-setup.exe` (or portable `simple-app-manager-windows-x86_64.zip`)
    - **macOS (Universal — Apple Silicon M1–M4 + Intel):** `SimpleAppManager-macos-universal.dmg` (or `simple-app-manager-macos-universal.tar.gz`)
 3. For `.tar.gz` / `.zip`, extract the folder anywhere (make sure to keep `LICENSE`, `LICENSE.it`, `NOTICE.md`, and `NOTICE_IT.md` alongside the app as required by PEFL); on macOS `.dmg`, drag **Simple App Manager.app** into **Applications**.
 4. Open **Simple App Manager**.
@@ -130,7 +130,7 @@ Scritto **100% in Rust** (senza Electron, Tauri o WebView pesanti), con interfac
 2. Scarica il pacchetto adatto al tuo computer:
    - **Linux (x86_64 AppImage — file singolo):** `SimpleAppManager-x86_64.AppImage` (`chmod +x SimpleAppManager-x86_64.AppImage` e avvia!)
    - **Linux (x86_64 archivio portatile):** `simple-app-manager-linux-x86_64.tar.gz`
-   - **Windows (x86_64):** `simple-app-manager-windows-x86_64.zip`
+   - **Windows (x86_64 installer — consigliato):** `SimpleAppManager-windows-x86_64-setup.exe` (oppure portatile `simple-app-manager-windows-x86_64.zip`)
    - **macOS (Universal — Apple Silicon M1–M4 + Intel):** `SimpleAppManager-macos-universal.dmg` (oppure `simple-app-manager-macos-universal.tar.gz`)
 3. Per `.tar.gz` / `.zip`, estrai la cartella dove preferisci (ricorda di mantenere insieme all'eseguibile i file `LICENSE`, `LICENSE.it`, `NOTICE.md` e `NOTICE_IT.md` come previsto dalla licenza PEFL); su macOS `.dmg`, trascina **Simple App Manager.app** in **Applicazioni**.
 4. Avvia **Simple App Manager**.
